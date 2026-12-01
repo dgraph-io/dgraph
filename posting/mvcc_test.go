@@ -712,8 +712,9 @@ func TestReadAtSnapshotAfterEmptyRollup(t *testing.T) {
 }
 
 // After a restart the Raft log replays commits that are already part of the rolled-up version.
-// Folding such a commit into the cached list puts a delta below minTs into it, and a delete-all
-// there makes every read of the entry fail in pIterator.seek. updateItemInCache must drop the entry.
+// Folding such a commit into the cached list puts a delta below minTs into it: a delete-all there
+// makes every read of the entry fail in pIterator.seek, and a single-edge delete silently hides the
+// edge a later commit re-added. updateItemInCache must drop the entry.
 func TestReplayedCommitBelowMinTsKeepsCachedListReadable(t *testing.T) {
 	const (
 		addTs    = 2
@@ -724,13 +725,19 @@ func TestReplayedCommitBelowMinTsKeepsCachedListReadable(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
-		readd    bool
+		delAll   bool   // delete-all, else a single-edge delete of uid 2
+		readdUID uint64 // 0 = no edge added after the delete
 		wantMeta byte
 		wantVer  uint64
 		want     []uint64
 	}{
-		{name: "empty", wantMeta: BitEmptyPosting, wantVer: delTs + 1, want: nil},
-		{name: "complete", readd: true, wantMeta: BitCompletePosting, wantVer: readdTs + 1, want: []uint64{3}},
+		{name: "empty", delAll: true, wantMeta: BitEmptyPosting, wantVer: delTs + 1},
+		{name: "complete", delAll: true, readdUID: 3, wantMeta: BitCompletePosting,
+			wantVer: readdTs + 1, want: []uint64{3}},
+		// A replayed single-edge delete does not fail the read; without the guard it
+		// silently hides the edge that a later commit re-added.
+		{name: "edge", readdUID: 2, wantMeta: BitCompletePosting,
+			wantVer: readdTs + 1, want: []uint64{2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useMemoryLayer(t, 10<<20)
@@ -738,10 +745,17 @@ func TestReplayedCommitBelowMinTsKeepsCachedListReadable(t *testing.T) {
 			attr := x.AttrInRootNamespace("replayBelowMinTs" + tc.name)
 			key := x.DataKey(attr, 1)
 
+			del := func() {
+				if tc.delAll {
+					addDeleteAllToUID(t, attr, 1, delTs-1, delTs)
+				} else {
+					addDelEdgeToUID(t, attr, 1, 2, delTs-1, delTs)
+				}
+			}
 			addEdgeToUID(t, attr, 1, 2, addTs-1, addTs)
-			addDeleteAllToUID(t, attr, 1, delTs-1, delTs)
-			if tc.readd {
-				addEdgeToUID(t, attr, 1, 3, readdTs-1, readdTs)
+			del()
+			if tc.readdUID != 0 {
+				addEdgeToUID(t, attr, 1, tc.readdUID, readdTs-1, readdTs)
 			}
 
 			kv := rollUpKey(t, key, rollupTs)
@@ -752,9 +766,47 @@ func TestReplayedCommitBelowMinTsKeepsCachedListReadable(t *testing.T) {
 			readTs := kv.Version
 			require.ElementsMatch(t, tc.want, uidsAt(t, key, readTs))
 
-			// Replay the delete-all with its original start and commit ts.
-			addDeleteAllToUID(t, attr, 1, delTs-1, delTs)
+			// Replay the delete with its original start and commit ts.
+			del()
 			require.ElementsMatch(t, tc.want, uidsAt(t, key, readTs))
 		})
 	}
+}
+
+// Backup reads every key at math.MaxUint64 and versions it with the list's rollup timestamp,
+// which for an emptied key is its minTs. Without minTs the marker backs up at version 0 and
+// loses to the older, non-empty version when a full and an incremental backup are restored.
+func TestBackupVersionAfterEmptyRollup(t *testing.T) {
+	require.NoError(t, pstore.DropAll())
+	attr := x.AttrInRootNamespace("emptyRollupBackup")
+	key := x.DataKey(attr, 1)
+	const (
+		addTs    = 2
+		delTs    = 5
+		rollupTs = 10
+	)
+
+	addEdgeToUID(t, attr, 1, 2, addTs-1, addTs)
+	addDelEdgeToUID(t, attr, 1, 2, delTs-1, delTs)
+	kv := rollUpKey(t, key, rollupTs)
+	require.Equal(t, []byte{BitEmptyPosting}, kv.UserMeta)
+
+	// The same read worker/backup.go does.
+	txn := pstore.NewTransactionAt(math.MaxUint64, false)
+	defer txn.Discard()
+	itr := txn.NewIterator(badger.IteratorOptions{AllVersions: true})
+	defer itr.Close()
+	itr.Seek(key)
+	require.True(t, itr.Valid())
+	l, err := ReadPostingList(slices.Clone(key), itr)
+	require.NoError(t, err)
+
+	alloc := z.NewAllocator(1<<10, "test")
+	defer alloc.Release()
+	buf := z.NewBuffer(1<<10, "test")
+	defer func() { require.NoError(t, buf.Release()) }()
+	bkv, err := l.ToBackupPostingList(&pb.BackupPostingList{}, alloc, buf)
+	require.NoError(t, err)
+	require.Equal(t, []byte{BitEmptyPosting}, bkv.UserMeta)
+	require.Equal(t, uint64(delTs+1), bkv.Version)
 }
