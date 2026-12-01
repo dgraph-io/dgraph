@@ -28,11 +28,15 @@ import (
 //
 // Rollup skips a key it rolled up less than 10s ago, so the tests wait emptyRollupCooldown between
 // the setup mutation and the delete, then give the delete's rollup emptyRollupWait to land.
-
+//
+// Incremental rollup is lossy: a batch is dropped when its channel is full, a key skipped during
+// its cooldown is not retried, and nothing reports that a key rolled up. A run in which none of the
+// emptied keys rolls up passes on the buggy build too. Many keys make that unlikely, not impossible.
+// The deterministic proof of the fix is in posting/mvcc_test.go; these are the end-to-end check.
 const (
 	emptyRollupCooldown = 11 * time.Second
 	emptyRollupWait     = 20 * time.Second
-	emptyRollupNodes    = 10
+	emptyRollupNodes    = 200
 )
 
 func startEmptyRollupCluster(t *testing.T) (*dgraphtest.LocalCluster, *dgraphapi.GrpcClient,
