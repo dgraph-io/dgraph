@@ -1051,6 +1051,12 @@ func (n *node) Run() {
 			if leader {
 				// Leader can send messages in parallel with writing to disk.
 				for i := range rd.Messages {
+					// When there is a `raftpb.EntryConfChange` after creating the snapshot,
+					// then the confState included in the snapshot is out of date. So we need
+					// to update the confState before sending a snapshot to a follower.
+					if rd.Messages[i].Type == raftpb.MsgSnap {
+						rd.Messages[i].Snapshot.Metadata.ConfState = *n.ConfState()
+					}
 					n.Send(&rd.Messages[i])
 				}
 			}
@@ -1110,6 +1116,10 @@ func (n *node) Run() {
 			if !leader {
 				// Followers should send messages later.
 				for i := range rd.Messages {
+					// See the leader's loop above: a snapshot must carry the current confState.
+					if rd.Messages[i].Type == raftpb.MsgSnap {
+						rd.Messages[i].Snapshot.Metadata.ConfState = *n.ConfState()
+					}
 					n.Send(&rd.Messages[i])
 				}
 			}
