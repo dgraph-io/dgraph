@@ -677,6 +677,39 @@ func TestConvertFloatToInt(t *testing.T) {
 	}
 }
 
+func TestConvertBigFloatToInt(t *testing.T) {
+	tests := []struct {
+		in      string
+		out     int64
+		failure string
+	}{
+		{in: "3", out: 3},
+		{in: "-3.7", out: -3},
+		{in: "522638295213.3243", out: 522638295213},
+		{in: "9223372036854775807", out: math.MaxInt64},
+		{in: "-9223372036854775808", out: math.MinInt64},
+		// Fractions are truncated toward zero, so these still fit.
+		{in: "9223372036854775807.5", out: math.MaxInt64},
+		{in: "-9223372036854775808.5", out: math.MinInt64},
+		{in: "9223372036854775808", failure: "BigFloat out of int64 range"},
+		{in: "-9223372036854775809", failure: "BigFloat out of int64 range"},
+		{in: "1e30", failure: "BigFloat out of int64 range"},
+		{in: "-1e30", failure: "BigFloat out of int64 range"},
+		{in: "+Inf", failure: "BigFloat out of int64 range"},
+		{in: "-Inf", failure: "BigFloat out of int64 range"},
+	}
+
+	for _, tc := range tests {
+		out, err := Convert(Val{Tid: BigFloatID, Value: []byte(tc.in)}, IntID)
+		if tc.failure != "" {
+			require.EqualError(t, err, tc.failure, "input %s", tc.in)
+			continue
+		}
+		require.NoError(t, err, "input %s", tc.in)
+		require.EqualValues(t, Val{Tid: IntID, Value: tc.out}, out, "input %s", tc.in)
+	}
+}
+
 func TestConvertStringToInt(t *testing.T) {
 	tests := []struct {
 		in      string
