@@ -38,6 +38,7 @@ type Options struct {
 	BlockClusterWideDrop bool
 	LimitNormalizeNode   int
 	QueryTimeout         time.Duration
+	QueryHedgeDelay      time.Duration
 	MaxRetries           int64
 	SharedInstance       bool
 
@@ -64,7 +65,7 @@ type Options struct {
 }
 
 // Config stores the global instance of this package's options.
-var Config Options
+var Config = Options{QueryHedgeDelay: time.Second}
 
 // IPRange represents an IP range.
 type IPRange struct {

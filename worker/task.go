@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: © 2017-2026 Istari Digital, Inc.
+ * SPDX-FileCopyrightText: 漏 2017-2026 Istari Digital, Inc.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -54,20 +54,24 @@ func invokeNetworkRequest(ctx context.Context, addr string,
 	return f(ctx, c)
 }
 
-const backupRequestGracePeriod = time.Second
-
 // TODO: Cross-server cancellation as described in Jeff Dean's talk.
 func processWithBackupRequest(
 	ctx context.Context,
 	gid uint32,
 	f func(context.Context, pb.WorkerClient) (interface{}, error)) (interface{}, error) {
-	addrs := groups().AnyTwoServers(gid)
+	return requestWithBackup(ctx, groups().AnyTwoServers(gid), x.Config.QueryHedgeDelay,
+		func(ctx context.Context, addr string) (interface{}, error) {
+			return invokeNetworkRequest(ctx, addr, f)
+		})
+}
+
+func requestWithBackup(ctx context.Context, addrs []string, delay time.Duration,
+	request func(context.Context, string) (interface{}, error)) (interface{}, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("No network connection")
 	}
 	if len(addrs) == 1 {
-		reply, err := invokeNetworkRequest(ctx, addrs[0], f)
-		return reply, err
+		return request(ctx, addrs[0])
 	}
 	type taskresult struct {
 		reply interface{}
@@ -79,18 +83,23 @@ func processWithBackupRequest(
 	defer cancel()
 
 	go func() {
-		reply, err := invokeNetworkRequest(ctx0, addrs[0], f)
+		reply, err := request(ctx0, addrs[0])
 		chResults <- taskresult{reply, err}
 	}()
 
-	timer := time.NewTimer(backupRequestGracePeriod)
+	var hedge <-chan time.Time
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		hedge = timer.C
+	}
 
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-timer.C:
+	case <-hedge:
 		go func() {
-			reply, err := invokeNetworkRequest(ctx0, addrs[1], f)
+			reply, err := request(ctx0, addrs[1])
 			chResults <- taskresult{reply, err}
 		}()
 		select {
@@ -111,7 +120,7 @@ func processWithBackupRequest(
 	case result := <-chResults:
 		if result.err != nil {
 			cancel() // Might as well cleanup resources ASAP
-			return invokeNetworkRequest(ctx, addrs[1], f)
+			return request(ctx, addrs[1])
 		}
 		return result.reply, nil
 	}
