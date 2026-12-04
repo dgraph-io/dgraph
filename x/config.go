@@ -38,6 +38,7 @@ type Options struct {
 	BlockClusterWideDrop bool
 	LimitNormalizeNode   int
 	QueryTimeout         time.Duration
+	QueryHedgeDelay      time.Duration
 	MaxRetries           int64
 	SharedInstance       bool
 

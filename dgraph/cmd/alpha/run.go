@@ -207,6 +207,8 @@ they form a Raft group and provide synchronous replication.
 		Flag("query-timeout",
 			"Maximum time after which a query execution will fail. If set to"+
 				" 0, the timeout is infinite.").
+		Flag("query-hedge-delay", "Time to wait before sending an outstanding cross-group read to a second replica. "+
+			"Set to 0 to retry only after the first replica returns an error.").
 		Flag("max-retries",
 			"Commits to disk will give up after these number of retries to prevent locking the "+
 				"worker in a failed state. Use -1 to retry infinitely.").
@@ -783,6 +785,8 @@ func run() {
 	x.Config.BlockClusterWideDrop = x.Config.Limit.GetBool("disallow-drop")
 	x.Config.LimitNormalizeNode = int(x.Config.Limit.GetInt64("normalize-node"))
 	x.Config.QueryTimeout = x.Config.Limit.GetDuration("query-timeout")
+	x.Config.QueryHedgeDelay = x.Config.Limit.GetDuration("query-hedge-delay")
+	x.AssertTruef(x.Config.QueryHedgeDelay >= 0, "query-hedge-delay must be non-negative, got %v", x.Config.QueryHedgeDelay)
 	x.Config.MaxRetries = x.Config.Limit.GetInt64("max-retries")
 	x.Config.SharedInstance = x.Config.Limit.GetBool("shared-instance")
 
