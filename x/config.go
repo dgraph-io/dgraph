@@ -65,7 +65,7 @@ type Options struct {
 }
 
 // Config stores the global instance of this package's options.
-var Config = Options{QueryHedgeDelay: time.Second}
+var Config Options
 
 // IPRange represents an IP range.
 type IPRange struct {

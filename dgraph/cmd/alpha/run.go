@@ -785,10 +785,7 @@ func run() {
 	x.Config.BlockClusterWideDrop = x.Config.Limit.GetBool("disallow-drop")
 	x.Config.LimitNormalizeNode = int(x.Config.Limit.GetInt64("normalize-node"))
 	x.Config.QueryTimeout = x.Config.Limit.GetDuration("query-timeout")
-	hedgeDelay, err := time.ParseDuration(x.Config.Limit.GetString("query-hedge-delay"))
-	x.Checkf(err, "invalid query-hedge-delay")
-	x.AssertTruef(hedgeDelay >= 0, "query-hedge-delay must be non-negative")
-	x.Config.QueryHedgeDelay = hedgeDelay
+	x.Config.QueryHedgeDelay = x.Config.Limit.GetDuration("query-hedge-delay")
 	x.Config.MaxRetries = x.Config.Limit.GetInt64("max-retries")
 	x.Config.SharedInstance = x.Config.Limit.GetBool("shared-instance")
 
