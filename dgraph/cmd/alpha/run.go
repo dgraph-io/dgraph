@@ -786,6 +786,7 @@ func run() {
 	x.Config.LimitNormalizeNode = int(x.Config.Limit.GetInt64("normalize-node"))
 	x.Config.QueryTimeout = x.Config.Limit.GetDuration("query-timeout")
 	x.Config.QueryHedgeDelay = x.Config.Limit.GetDuration("query-hedge-delay")
+	x.AssertTruef(x.Config.QueryHedgeDelay >= 0, "query-hedge-delay must be non-negative, got %v", x.Config.QueryHedgeDelay)
 	x.Config.MaxRetries = x.Config.Limit.GetInt64("max-retries")
 	x.Config.SharedInstance = x.Config.Limit.GetBool("shared-instance")
 
