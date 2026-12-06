@@ -878,7 +878,7 @@ func (asuite *AclTestSuite) TestPredicatePermission() {
 
 	// Schema query is allowed to all logged in users.
 	queryWithShouldFail(t, gc, false, schemaQuery)
-	// The query should return emptry response, alter and mutation
+	// The query should return empty response, alter and mutation
 	// should be blocked when no rule is defined.
 	queryWithShouldFail(t, gc, false, query)
 	mutatePredicateWithUserAccount(t, gc, true)
@@ -1428,7 +1428,7 @@ func (asuite *AclTestSuite) TestDeleteQueryWithACLPermissions() {
 
 	resp, err = gc.Query(query)
 	require.NoError(t, err, "Error while querying data")
-	// Because alise had permission to dgraph.type the node reference has been deleted
+	// Because alice had permission to dgraph.type the node reference has been deleted
 	require.NoError(t, dgraphapi.CompareJSON(`{"q1":[{"name":"RandomGuy2","age":25,  "nickname": "RG2"}]}`,
 		string(resp.GetJson())))
 }
