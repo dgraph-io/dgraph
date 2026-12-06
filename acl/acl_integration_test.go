@@ -440,7 +440,7 @@ func (asuite *AclTestSuite) TestACLNamespaceEdge() {
 	mu := &api.Mutation{SetJson: []byte(json), CommitNow: true}
 	_, err = gc.Mutate(mu)
 	require.Error(t, err)
-	require.ErrorContains(t, err, "could not insert duplicate value") // Could be gaurdian or groot
+	require.ErrorContains(t, err, "could not insert duplicate value") // Could be guardian or groot
 }
 
 func (asuite *AclTestSuite) TestACLDuplicateGrootUser() {
