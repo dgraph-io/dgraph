@@ -575,10 +575,14 @@ func GetIPsFromString(str string) ([]IPRange, error) {
 				}
 			} else {
 				// string is CIDR block like 192.168.0.0/16 or fd03:b188:0f3c:9ec4::/64
-				rangeLo, network, err := net.ParseCIDR(s)
+				_, network, err := net.ParseCIDR(s)
 				if err != nil {
 					return nil, errors.Errorf("invalid CIDR block: %s", s)
 				}
+				// Use the network address rather than the IP that ParseCIDR returns:
+				// for "192.168.1.5/16" the latter is 192.168.1.5, not 192.168.0.0.
+				// To16 keeps IPv4 ranges in the same 16-byte form as net.ParseIP.
+				rangeLo := network.IP.To16()
 
 				addrLen, maskLen := len(rangeLo), len(network.Mask)
 				rangeHi := make(net.IP, len(rangeLo))
