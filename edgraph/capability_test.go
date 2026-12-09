@@ -52,6 +52,9 @@ var capabilitySites = map[string]Capability{
 	"edgraph/namespace.go:DropNamespace":   CapClusterAdmin,
 	"edgraph/namespace.go:ListNamespaces":  CapClusterAdmin,
 
+	"edgraph/server.go:UpdateExtSnapshotStreamingState": CapClusterAdmin,
+	"edgraph/server.go:StreamExtSnapshot":               CapClusterAdmin,
+
 	"graphql/resolve/middlewares.go:resolveGuardianOfTheGalaxyAuth": CapClusterAdmin,
 	// Leasing UIDs. Not administration: `dgraph live` does it on every run, which is
 	// why it is not CapClusterAdmin.
@@ -68,8 +71,6 @@ var capabilitySites = map[string]Capability{
 	// these checked before.
 	"edgraph/server.go:Health":                           CapTenantAdmin,
 	"edgraph/server.go:State":                            CapTenantAdmin,
-	"edgraph/server.go:UpdateExtSnapshotStreamingState":  CapTenantAdmin,
-	"edgraph/server.go:StreamExtSnapshot":                CapTenantAdmin,
 	"graphql/resolve/middlewares.go:resolveGuardianAuth": CapTenantAdmin,
 }
 
