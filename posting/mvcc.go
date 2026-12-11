@@ -824,7 +824,7 @@ func (ml *MemoryLayer) warmCachedUids(key []byte, cacheItem *CachePL, lCopy *Lis
 		// gets here holds a cache hit on a list that cannot be read, so otherwise both the wasted
 		// walk and this log line recur at read QPS. Abandoning caps them at one per commit to the
 		// key, which is the bound doRollup gets from its own per-key dedupe.
-		cached.abandonUidWarm()
+		cached.abandonUidWarm(lCopy.mutationMap.committedUidsTime)
 		glog.Warningf("Giving up on materializing calculated UIDs for key [%x]: %v", key, err)
 		return
 	}
