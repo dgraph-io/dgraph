@@ -490,3 +490,23 @@ func CopyUidPack(pack *pb.UidPack) *pb.UidPack {
 
 	return packCopy
 }
+
+// MaxUid returns the largest UID in pack for which include returns true (or the
+// largest UID overall if include is nil), or 0 if no matching UID exists.
+// Blocks and UIDs within each block are sorted in ascending order, so blocks
+// are scanned from last to first and only unpacked as needed.
+func MaxUid(pack *pb.UidPack, include func(uint64) bool) uint64 {
+	if pack == nil || len(pack.Blocks) == 0 {
+		return 0
+	}
+	for i := len(pack.Blocks) - 1; i >= 0; i-- {
+		d := Decoder{Pack: pack, blockIdx: i}
+		uids := d.UnpackBlock()
+		for j := len(uids) - 1; j >= 0; j-- {
+			if include == nil || include(uids[j]) {
+				return uids[j]
+			}
+		}
+	}
+	return 0
+}
