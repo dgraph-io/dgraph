@@ -288,6 +288,21 @@ func fromBackupKey(key []byte) ([]byte, uint64, error) {
 	return x.FromBackupKey(backupKey), backupKey.Namespace, nil
 }
 
+func maxPostingListUid(pl *pb.PostingList) uint64 {
+	if pl == nil {
+		return 0
+	}
+	maxUid := codec.MaxUid(pl.Pack)
+	for _, p := range pl.Postings {
+		// Only REF postings store target node UIDs; VALUE/VALUE_LANG store
+		// sentinels or language fingerprints, and DeleteAll uses math.MaxUint64.
+		if p.PostingType == pb.Posting_REF && p.Uid != math.MaxUint64 {
+			maxUid = x.Max(maxUid, p.Uid)
+		}
+	}
+	return maxUid
+}
+
 func (m *mapper) processReqCh(ctx context.Context) error {
 	buf := z.NewBuffer(20<<20, "processKVList")
 	defer func() {
@@ -376,6 +391,8 @@ func (m *mapper) processReqCh(ctx context.Context) error {
 
 			pl := posting.FromBackupPostingList(backupPl)
 			defer codec.FreePack(pl.Pack)
+
+			maxUid = x.Max(maxUid, maxPostingListUid(pl))
 
 			shouldSplit := proto.Size(pl) >= (1<<20)/2 && len(pl.Pack.Blocks) > 1
 			if !shouldSplit || parsedKey.HasStartUid || len(pl.GetSplits()) > 0 {

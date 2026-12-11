@@ -7,6 +7,7 @@ package worker
 
 import (
 	"context"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/badger/v4/options"
+	"github.com/dgraph-io/dgo/v250/protos/api"
+	"github.com/dgraph-io/dgraph/v25/codec"
 	"github.com/dgraph-io/dgraph/v25/posting"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/x"
@@ -112,4 +115,159 @@ func TestRunOfflineRestoreReportsMaxLease(t *testing.T) {
 		"offline restore must report the max uid in the backup so Zero's uid lease can be bumped")
 	assert.GreaterOrEqual(t, result.MaxLeaseNsId, maxNs,
 		"offline restore must report the max namespace in the backup so Zero's ns lease can be bumped")
+}
+
+// TestRestoreMaxUidIncludesEdgeTargets verifies that restore's max UID calculation includes
+// target UIDs that appear only inside UID-edge posting lists (both plain packed UIDs and faceted
+// REF postings), while ignoring sentinel UIDs on VALUE / VALUE_LANG postings.
+func TestRestoreMaxUidIncludesEdgeTargets(t *testing.T) {
+	oldBadger, oldTmp := x.WorkerConfig.Badger, x.WorkerConfig.TmpDir
+	x.WorkerConfig.Badger.NumGoroutines = badger.DefaultOptions("").NumGoroutines
+	x.WorkerConfig.TmpDir = t.TempDir()
+	defer func() { x.WorkerConfig.Badger, x.WorkerConfig.TmpDir = oldBadger, oldTmp }()
+
+	const (
+		commitTs         = 5
+		readTs           = 10
+		sourceUid        = uint64(0x1)
+		packedTargetUid  = uint64(0x5000)
+		facetedTargetUid = uint64(0x6000)
+	)
+
+	cases := []struct {
+		name           string
+		packedTargets  []uint64
+		facetedTargets []uint64
+		wantMaxUid     uint64
+	}{
+		{
+			name:          "plain packed uid edge target",
+			packedTargets: []uint64{0x10, packedTargetUid},
+			wantMaxUid:    packedTargetUid,
+		},
+		{
+			name:           "faceted ref posting target",
+			packedTargets:  []uint64{0x10, packedTargetUid},
+			facetedTargets: []uint64{facetedTargetUid},
+			wantMaxUid:     facetedTargetUid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := badger.OpenManaged(badger.DefaultOptions(t.TempDir()).WithLogger(nil))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, db.Close()) }()
+
+			nameAttr := x.NamespaceAttr(x.RootNamespace, "name")
+			bioAttr := x.NamespaceAttr(x.RootNamespace, "bio")
+			friendAttr := x.NamespaceAttr(x.RootNamespace, "friend")
+			knowsAttr := x.NamespaceAttr(x.RootNamespace, "knows")
+			preds := []string{nameAttr, bioAttr, friendAttr, knowsAttr}
+
+			txn := db.NewTransactionAt(commitTs, true)
+
+			// Scalar VALUE posting with math.MaxUint64 sentinel UID must not pollute maxUid.
+			valBytes, err := proto.Marshal(&pb.PostingList{Postings: []*pb.Posting{{
+				Uid: math.MaxUint64, Value: []byte("Alice"), ValType: pb.Posting_STRING, PostingType: pb.Posting_VALUE,
+			}}})
+			require.NoError(t, err)
+			require.NoError(t, txn.SetEntry(
+				badger.NewEntry(x.DataKey(nameAttr, sourceUid), valBytes).WithMeta(posting.BitCompletePosting)))
+
+			// Language-tagged VALUE_LANG posting with high fingerprint UID must not pollute maxUid.
+			langBytes, err := proto.Marshal(&pb.PostingList{Postings: []*pb.Posting{{
+				Uid: 0xdeadbeefdeadbeef, Value: []byte("hi"), ValType: pb.Posting_STRING,
+				PostingType: pb.Posting_VALUE_LANG, LangTag: []byte("en"),
+			}}})
+			require.NoError(t, err)
+			require.NoError(t, txn.SetEntry(
+				badger.NewEntry(x.DataKey(bioAttr, sourceUid), langBytes).WithMeta(posting.BitCompletePosting)))
+
+			// Plain UID edges stored in UidPack (target nodes have no predicates of their own).
+			pack := codec.Encode(tc.packedTargets, 256)
+			defer codec.FreePack(pack)
+			edgeBytes, err := proto.Marshal(&pb.PostingList{Pack: pack})
+			require.NoError(t, err)
+			require.NoError(t, txn.SetEntry(
+				badger.NewEntry(x.DataKey(friendAttr, sourceUid), edgeBytes).WithMeta(posting.BitCompletePosting)))
+
+			// Faceted UID edges stored in Postings with PostingType == Posting_REF.
+			if len(tc.facetedTargets) > 0 {
+				var postings []*pb.Posting
+				for _, target := range tc.facetedTargets {
+					postings = append(postings, &pb.Posting{
+						Uid:         target,
+						PostingType: pb.Posting_REF,
+						Facets: []*api.Facet{{
+							Key:     "since",
+							Value:   []byte("2020"),
+							ValType: api.Facet_STRING,
+						}},
+					})
+				}
+				facetedBytes, err := proto.Marshal(&pb.PostingList{Postings: postings})
+				require.NoError(t, err)
+				require.NoError(t, txn.SetEntry(
+					badger.NewEntry(x.DataKey(knowsAttr, sourceUid), facetedBytes).WithMeta(posting.BitCompletePosting)))
+			}
+
+			require.NoError(t, txn.CommitAt(commitTs, nil))
+
+			backupDir := filepath.Join(t.TempDir(), "backups")
+			unixTs := time.Now().UTC().Format("20060102.150405.000")
+			req := &pb.BackupRequest{
+				ReadTs:      readTs,
+				GroupId:     1,
+				UnixTs:      unixTs,
+				Destination: backupDir,
+				Predicates:  preds,
+				ForceFull:   true,
+			}
+			bp := NewBackupProcessor(db, req)
+			defer bp.Close()
+			_, err = bp.WriteBackup(context.Background())
+			require.NoError(t, err)
+
+			m := &Manifest{
+				ManifestBase: ManifestBase{
+					Type:        "full",
+					ReadTs:      readTs,
+					BackupId:    "edge-target-max-uid",
+					BackupNum:   1,
+					Version:     x.ManifestVersion,
+					Path:        "dgraph." + unixTs,
+					Compression: "snappy",
+				},
+				Groups: map[uint32][]string{1: preds},
+			}
+			require.NoError(t, bp.CompleteBackup(context.Background(), m))
+
+			mapRes, err := RunMapper(&pb.RestoreRequest{Location: backupDir, GroupId: 1, RestoreTs: 1}, t.TempDir())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMaxUid, mapRes.maxUid, "mapper max uid should include edge targets")
+
+			result := RunOfflineRestore(filepath.Join(t.TempDir(), "p"), backupDir, "", "", nil, options.Snappy, 0)
+			require.NoError(t, result.Err)
+			require.Equal(t, tc.wantMaxUid, result.MaxLeaseUid,
+				"offline restore max lease uid should include edge targets")
+		})
+	}
+}
+
+func TestMaxPostingListUidIgnoresSentinels(t *testing.T) {
+	pack := codec.Encode([]uint64{0x10, 0x42}, 256)
+	defer codec.FreePack(pack)
+
+	pl := &pb.PostingList{
+		Pack: pack,
+		Postings: []*pb.Posting{
+			{Uid: math.MaxUint64, Op: posting.Del, Value: []byte(x.Star), PostingType: pb.Posting_REF},
+			{Uid: math.MaxUint64, Value: []byte("v"), PostingType: pb.Posting_VALUE},
+			{Uid: 0xdeadbeefdeadbeef, Value: []byte("v"), PostingType: pb.Posting_VALUE_LANG},
+			{Uid: 0x99, PostingType: pb.Posting_REF},
+		},
+	}
+	require.Equal(t, uint64(0x99), maxPostingListUid(pl))
+	require.Equal(t, uint64(0), maxPostingListUid(nil))
 }
