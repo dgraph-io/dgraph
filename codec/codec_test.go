@@ -349,12 +349,13 @@ func TestCopyUidPack(t *testing.T) {
 }
 
 func TestMaxUid(t *testing.T) {
-	require.Equal(t, uint64(0), MaxUid(nil))
-	require.Equal(t, uint64(0), MaxUid(&pb.UidPack{}))
+	require.Equal(t, uint64(0), MaxUid(nil, nil))
+	require.Equal(t, uint64(0), MaxUid(&pb.UidPack{}, nil))
 
 	single := Encode([]uint64{42}, 10)
 	defer FreePack(single)
-	require.Equal(t, uint64(42), MaxUid(single))
+	require.Equal(t, uint64(42), MaxUid(single, nil))
+	require.Equal(t, uint64(0), MaxUid(single, func(uid uint64) bool { return uid != 42 }))
 
 	uids := make([]uint64, 35)
 	for i := range uids {
@@ -363,5 +364,6 @@ func TestMaxUid(t *testing.T) {
 	multi := Encode(uids, 10)
 	defer FreePack(multi)
 	require.Greater(t, len(multi.Blocks), 1)
-	require.Equal(t, uint64(3500), MaxUid(multi))
+	require.Equal(t, uint64(3500), MaxUid(multi, nil))
+	require.Equal(t, uint64(1900), MaxUid(multi, func(uid uint64) bool { return uid < 2000 }))
 }

@@ -292,15 +292,31 @@ func maxPostingListUid(pl *pb.PostingList) uint64 {
 	if pl == nil {
 		return 0
 	}
-	maxUid := codec.MaxUid(pl.Pack)
+	var maxUid uint64
+	var nonRef map[uint64]struct{}
 	for _, p := range pl.Postings {
 		// Only REF postings store target node UIDs; VALUE/VALUE_LANG store
-		// sentinels or language fingerprints, and DeleteAll uses math.MaxUint64.
-		if p.PostingType == pb.Posting_REF && p.Uid != math.MaxUint64 {
-			maxUid = x.Max(maxUid, p.Uid)
+		// sentinels or fingerprints (which are also present in pl.Pack), and
+		// DeleteAll uses math.MaxUint64.
+		if p.PostingType == pb.Posting_REF {
+			if p.Uid != math.MaxUint64 {
+				maxUid = x.Max(maxUid, p.Uid)
+			}
+			continue
 		}
+		if nonRef == nil {
+			nonRef = make(map[uint64]struct{}, len(pl.Postings))
+		}
+		nonRef[p.Uid] = struct{}{}
 	}
-	return maxUid
+	packMax := codec.MaxUid(pl.Pack, func(uid uint64) bool {
+		if uid == math.MaxUint64 {
+			return false
+		}
+		_, skip := nonRef[uid]
+		return !skip
+	})
+	return x.Max(maxUid, packMax)
 }
 
 func (m *mapper) processReqCh(ctx context.Context) error {

@@ -167,19 +167,31 @@ func TestRestoreMaxUidIncludesEdgeTargets(t *testing.T) {
 
 			txn := db.NewTransactionAt(commitTs, true)
 
-			// Scalar VALUE posting with math.MaxUint64 sentinel UID must not pollute maxUid.
-			valBytes, err := proto.Marshal(&pb.PostingList{Postings: []*pb.Posting{{
-				Uid: math.MaxUint64, Value: []byte("Alice"), ValType: pb.Posting_STRING, PostingType: pb.Posting_VALUE,
-			}}})
+			// Scalar VALUE posting with math.MaxUint64 sentinel UID (including in Pack, as
+			// rollup encodes every posting's Uid into Pack) must not pollute maxUid.
+			valPack := codec.Encode([]uint64{math.MaxUint64}, 256)
+			defer codec.FreePack(valPack)
+			valBytes, err := proto.Marshal(&pb.PostingList{
+				Pack: valPack,
+				Postings: []*pb.Posting{{
+					Uid: math.MaxUint64, Value: []byte("Alice"), ValType: pb.Posting_STRING, PostingType: pb.Posting_VALUE,
+				}},
+			})
 			require.NoError(t, err)
 			require.NoError(t, txn.SetEntry(
 				badger.NewEntry(x.DataKey(nameAttr, sourceUid), valBytes).WithMeta(posting.BitCompletePosting)))
 
-			// Language-tagged VALUE_LANG posting with high fingerprint UID must not pollute maxUid.
-			langBytes, err := proto.Marshal(&pb.PostingList{Postings: []*pb.Posting{{
-				Uid: 0xdeadbeefdeadbeef, Value: []byte("hi"), ValType: pb.Posting_STRING,
-				PostingType: pb.Posting_VALUE_LANG, LangTag: []byte("en"),
-			}}})
+			// Language-tagged VALUE_LANG posting with high fingerprint UID (including in Pack)
+			// must not pollute maxUid.
+			langPack := codec.Encode([]uint64{0xdeadbeefdeadbeef}, 256)
+			defer codec.FreePack(langPack)
+			langBytes, err := proto.Marshal(&pb.PostingList{
+				Pack: langPack,
+				Postings: []*pb.Posting{{
+					Uid: 0xdeadbeefdeadbeef, Value: []byte("hi"), ValType: pb.Posting_STRING,
+					PostingType: pb.Posting_VALUE_LANG, LangTag: []byte("en"),
+				}},
+			})
 			require.NoError(t, err)
 			require.NoError(t, txn.SetEntry(
 				badger.NewEntry(x.DataKey(bioAttr, sourceUid), langBytes).WithMeta(posting.BitCompletePosting)))
@@ -256,7 +268,8 @@ func TestRestoreMaxUidIncludesEdgeTargets(t *testing.T) {
 }
 
 func TestMaxPostingListUidIgnoresSentinels(t *testing.T) {
-	pack := codec.Encode([]uint64{0x10, 0x42}, 256)
+	// Include scalar/lang fingerprints and math.MaxUint64 inside Pack as rollup does.
+	pack := codec.Encode([]uint64{0x10, 0x42, 0xdeadbeefdeadbeef, math.MaxUint64}, 256)
 	defer codec.FreePack(pack)
 
 	pl := &pb.PostingList{
@@ -269,5 +282,17 @@ func TestMaxPostingListUidIgnoresSentinels(t *testing.T) {
 		},
 	}
 	require.Equal(t, uint64(0x99), maxPostingListUid(pl))
+
+	// Pure scalar list (all packed UIDs are VALUE / VALUE_LANG fingerprints or math.MaxUint64).
+	scalarPack := codec.Encode([]uint64{0x123456789abcdef0, math.MaxUint64}, 256)
+	defer codec.FreePack(scalarPack)
+	scalarPl := &pb.PostingList{
+		Pack: scalarPack,
+		Postings: []*pb.Posting{
+			{Uid: 0x123456789abcdef0, Value: []byte("tag"), PostingType: pb.Posting_VALUE},
+			{Uid: math.MaxUint64, Value: []byte("Alice"), PostingType: pb.Posting_VALUE},
+		},
+	}
+	require.Equal(t, uint64(0), maxPostingListUid(scalarPl))
 	require.Equal(t, uint64(0), maxPostingListUid(nil))
 }
