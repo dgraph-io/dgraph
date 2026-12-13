@@ -382,6 +382,13 @@ func (mm *MutableLayer) insertPosting(mpost *pb.Posting, hasCountIndex bool) {
 					mm.currentEntries.Postings[postIndex] = mpost
 					return
 				}
+				if post.Op == Ovr {
+					// The value was already committed (shouldAddCountEdge turned this transaction's SET
+					// into an OVR), so dropping the entry would leave nothing that deletes the committed
+					// value. Record the delete instead.
+					mm.currentEntries.Postings[postIndex] = mpost
+					return
+				}
 				res := mm.currentEntries.Postings[:postIndex]
 				if postIndex+1 <= len(mm.currentEntries.Postings) {
 					res = append(res,
