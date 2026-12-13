@@ -413,6 +413,11 @@ func (lc *LocalCache) UpdateDeltasAndDiscardLists() {
 		data := pl.getMutation(lc.startTs)
 		if len(data) > 0 {
 			lc.deltas[key] = data
+		} else if pl.mutationEmptied(lc.startTs) {
+			// The transaction's mutations on this list cancelled each other out (for a count index, a DEL
+			// of the transaction's own SET removes the pending posting). Drop the delta stored by an
+			// earlier call, or CommitToDisk would still commit the SET.
+			delete(lc.deltas, key)
 		}
 		lc.maxVersions[key] = pl.maxVersion()
 		// We can't run pl.release() here because LocalCache is still being used by other callers
