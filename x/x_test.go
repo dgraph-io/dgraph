@@ -8,6 +8,7 @@ package x
 import (
 	"fmt"
 	"math"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -185,4 +186,35 @@ func TestToHex(t *testing.T) {
 	require.Equal(t, []byte(`<0xff>`), ToHex(255, true))
 	require.Equal(t, []byte(`"0xffffffffffffffff"`), ToHex(math.MaxUint64, false))
 	require.Equal(t, []byte(`<0xffffffffffffffff>`), ToHex(math.MaxUint64, true))
+}
+
+func TestGetIPsFromStringCIDRWithHostBits(t *testing.T) {
+	tests := []struct {
+		cidr         string
+		lower, upper net.IP
+	}{
+		{"192.168.0.0/16", net.ParseIP("192.168.0.0"), net.ParseIP("192.168.255.255")},
+		{"192.168.1.5/16", net.ParseIP("192.168.0.0"), net.ParseIP("192.168.255.255")},
+		{"10.1.2.3/8", net.ParseIP("10.0.0.0"), net.ParseIP("10.255.255.255")},
+		{"fd03:b188:0f3c:9ec4::babe/64",
+			net.ParseIP("fd03:b188:0f3c:9ec4::"), net.ParseIP("fd03:b188:0f3c:9ec4:ffff:ffff:ffff:ffff")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.cidr, func(t *testing.T) {
+			ranges, err := GetIPsFromString(tt.cidr)
+			require.NoError(t, err)
+			require.Len(t, ranges, 1)
+			require.Equal(t, tt.lower, ranges[0].Lower)
+			require.Equal(t, tt.upper, ranges[0].Upper)
+		})
+	}
+
+	prev := WorkerConfig.WhiteListedIPRanges
+	t.Cleanup(func() { WorkerConfig.WhiteListedIPRanges = prev })
+	ranges, err := GetIPsFromString("192.168.1.5/16")
+	require.NoError(t, err)
+	WorkerConfig.WhiteListedIPRanges = ranges
+	require.True(t, IsIpWhitelisted("192.168.0.1"))
+	require.True(t, IsIpWhitelisted("192.168.255.254"))
+	require.False(t, IsIpWhitelisted("192.169.0.1"))
 }
