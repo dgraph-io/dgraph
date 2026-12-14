@@ -1121,7 +1121,7 @@ upsert {
 	testutil.CompareJSON(t, `{"data":{"q":[{"name":"user1","works_for":"company1","color":"red"},`+
 		`{"name":"user2","works_for":"company1","color":"red"}]}}`, res)
 
-	// delete color for employess of company1 and set color for employees of company2
+	// delete color for employees of company1 and set color for employees of company2
 	m3 := `
 upsert {
   query {
@@ -2806,7 +2806,7 @@ func TestUpsertMultiValueJson(t *testing.T) {
 	testutil.CompareJSON(t, `{"data":{"q":[{"name":"user1","works_for":"company1","color":"red"},`+
 		`{"name":"user2","works_for":"company1","color":"red"}]}}`, res)
 
-	// delete color for employess of company1 and set color for employees of company2
+	// delete color for employees of company1 and set color for employees of company2
 	m3 := `
 {
   "query": "{u1(func: eq(works_for, \"company1\")) {c1 as uid} u2(func: eq(works_for, \"company2\")) {c2 as uid}}",
