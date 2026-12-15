@@ -682,6 +682,17 @@ func TestCountMutationSequencesInTxn(t *testing.T) {
 			uids, err := l.Uids(ListOptions{ReadTs: base + 12})
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.wantUids, uids.Uids)
+
+			// The count index must agree: uid 1 is under count 1 only if one edge is left.
+			var wantCounted []uint64
+			if tc.wantLength == 1 {
+				wantCounted = []uint64{1}
+			}
+			cl, err := GetNoStore(x.CountKey(attr, 1, false), base+12)
+			require.NoError(t, err)
+			counted, err := cl.Uids(ListOptions{ReadTs: base + 12})
+			require.NoError(t, err)
+			require.ElementsMatch(t, wantCounted, counted.Uids)
 		})
 	}
 }
