@@ -14,6 +14,7 @@ import (
 	"github.com/golang/glog"
 	"github.com/pkg/errors"
 	"go.etcd.io/etcd/raft/v3"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/dgraph/v25/conn"
@@ -43,14 +44,15 @@ func (n *node) populateSnapshot(snap *pb.Snapshot, pl *conn.Pool) error {
 	ctx, cancel := context.WithCancel(n.ctx)
 	defer cancel()
 
-	// Set my RaftContext on the snapshot, so it's easier to locate me.
-	snap.Context = n.RaftContext
+	// Send a copy with my RaftContext so retries keep the original leader address.
+	request := proto.Clone(snap).(*pb.Snapshot)
+	request.Context = n.RaftContext
 	stream, err := c.StreamSnapshot(ctx)
 	if err != nil {
 		return err
 	}
 
-	if err := stream.Send(snap); err != nil {
+	if err := stream.Send(request); err != nil {
 		return err
 	}
 
