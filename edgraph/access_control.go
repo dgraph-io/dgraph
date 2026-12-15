@@ -24,12 +24,12 @@ type Capability int
 
 const (
 	// CapClusterAdmin is authority over the whole cluster: creating and dropping
-	// namespaces, dropping all data, resetting passwords across tenants. Nothing
-	// scoped to a single tenant should require it.
+	// namespaces, dropping all data, resetting passwords across tenants, running an
+	// external-snapshot import. Nothing scoped to a single tenant should require it.
 	CapClusterAdmin Capability = iota
 
 	// CapTenantAdmin is administrative authority within a tenant — reading cluster
-	// state and health, arming an external-snapshot import.
+	// state and health.
 	//
 	// It is a weaker capability than CapClusterAdmin, and under the built-in policy
 	// the difference is real but narrow: CapClusterAdmin additionally requires the

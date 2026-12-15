@@ -47,12 +47,10 @@ func (predicateACL) AuthorizeCapability(ctx context.Context, c Capability) error
 		// ACL-off cluster, and it has never needed a credential to do so.
 		return authSuperAdmin(ctx)
 	case CapTenantAdmin:
-		// Also unchanged, and also not an oversight. Its sites are Health(all),
-		// State, and the external-snapshot pair; the snapshot pair already adds
-		// hasPoormansAuth of its own. Requiring break-glass for the first two would
-		// newly gate /state and /health?all behind the IP whitelist, which is a
-		// monitoring-visible change with a blast radius of its own. Separate
-		// decision, separate change.
+		// Also unchanged, and also not an oversight. Its sites are Health(all) and
+		// State. Requiring break-glass for them would newly gate /state and
+		// /health?all behind the IP whitelist, which is a monitoring-visible change
+		// with a blast radius of its own. Separate decision, separate change.
 		return authorizeGuardians(ctx)
 	}
 	// Fail closed. A capability with no case here is a wiring bug, and reading an
