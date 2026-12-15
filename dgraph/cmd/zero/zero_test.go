@@ -156,7 +156,7 @@ func TestZeroHealth(t *testing.T) {
 	require.Equal(t, string(body), "OK")
 }
 
-// TestZeroCmdlineEndpointsNotExposed mirrors the Alpha test of the same name.
+// TestZeroCmdlineEndpointsNotExposed mirrors Alpha's TestCmdlineEndpointsNotExposed.
 func TestZeroCmdlineEndpointsNotExposed(t *testing.T) {
 	client := http.Client{Timeout: 3 * time.Second}
 	base := "http://" + testutil.ContainerAddr("zero1", 6080)
