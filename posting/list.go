@@ -14,6 +14,7 @@ import (
 	"math"
 	"sort"
 	"sync/atomic"
+	"time"
 
 	"github.com/dgryski/go-farm"
 	"github.com/golang/glog"
@@ -66,12 +67,13 @@ const (
 // List stores the in-memory representation of a posting list.
 type List struct {
 	x.SafeMutex
-	key          []byte
-	plist        *pb.PostingList
-	mutationMap  *MutableLayer
-	minTs        uint64       // commit timestamp of immutable layer, reject reads before this ts.
-	maxTs        uint64       // max commit timestamp seen for this list.
-	uidWarmState atomic.Int32 // One of the uidWarm* states below. See tryStartUidWarm.
+	key              []byte
+	plist            *pb.PostingList
+	mutationMap      *MutableLayer
+	minTs            uint64       // commit timestamp of immutable layer, reject reads before this ts.
+	maxTs            uint64       // max commit timestamp seen for this list.
+	uidWarmState     atomic.Int32 // One of the uidWarm* states below. See tryStartUidWarm.
+	uidWarmNotBefore atomic.Int64 // UnixNano deadline for retrying after a stale drop; 0 = unthrottled.
 
 	cache []byte
 }
@@ -1809,12 +1811,27 @@ const (
 	uidWarmAbandoned              // A warm failed against the current state. Do not retry until it changes.
 )
 
+// uidWarmDropCooldown bounds how often a read-hot and write-hot key retries a UID warm after a
+// commit lands mid-walk and invalidates the result, matching doRollup's per-key attempt throttle.
+const uidWarmDropCooldown = 10 * time.Second
+
+var uidWarmNow = func() int64 {
+	return time.Now().UnixNano()
+}
+
 // tryStartUidWarm elects a single warmer for l, reporting whether the caller won. Materializing
 // calculatedUids is an optimization and never a correctness requirement, so a reader that loses the
 // election serves its read unwarmed rather than queueing behind the winner. Pair a win with
 // finishUidWarm or abandonUidWarm.
 func (l *List) tryStartUidWarm() bool {
+	if notBefore := l.uidWarmNotBefore.Load(); notBefore != 0 && uidWarmNow() < notBefore {
+		return false
+	}
 	return l.uidWarmState.CompareAndSwap(uidWarmIdle, uidWarmRunning)
+}
+
+func (l *List) throttleUidWarm() {
+	l.uidWarmNotBefore.Store(uidWarmNow() + int64(uidWarmDropCooldown))
 }
 
 // finishUidWarm releases the election won by tryStartUidWarm, leaving l open to being warmed again.
@@ -1823,28 +1840,43 @@ func (l *List) finishUidWarm() {
 	l.uidWarmState.CompareAndSwap(uidWarmRunning, uidWarmIdle)
 }
 
-// abandonUidWarm gives up on materializing l's uids, so that no later reader retries it. A walk
-// fails when the list itself cannot be read -- a multi-part list with an unreadable split, say --
-// and retrying costs another full walk plus a Badger read per split, for a slice that reads do not
-// need. setMutationAfterCommit lifts this on the next commit to the list, so a failure suppresses
-// one attempt per state rather than permanently.
-func (l *List) abandonUidWarm() {
+// abandonUidWarm gives up on materializing l's uids against committedUidsTime, so that no later
+// reader retries the same failing state. A walk fails when the list itself cannot be read -- a
+// multi-part list with an unreadable split, say -- and retrying costs another full walk plus a
+// Badger read per split, for a slice that reads do not need. Comparing committedUidsTime under l's
+// write lock ensures a commit that landed mid-walk is never parked untested; when l has already
+// moved on, retries are throttled instead of parked and false is returned.
+func (l *List) abandonUidWarm(committedUidsTime uint64) bool {
+	l.Lock()
+	defer l.Unlock()
+
+	if l.mutationMap == nil || l.mutationMap.committedUidsTime != committedUidsTime {
+		l.throttleUidWarm()
+		return false
+	}
 	l.uidWarmState.Store(uidWarmAbandoned)
+	return true
 }
 
 // publishCalculatedUids installs uids, materialized from a private copy of l taken at
-// committedUidsTime, onto l itself, reporting whether it published. It drops the result if l moved on
-// while the copy was being walked, and it holds l's write lock only for the handover.
+// committedUidsTime, onto l itself, reporting whether it published. It drops the result and
+// throttles retries if l moved on while the copy was being walked, and it holds l's write lock
+// only for the handover.
 func (l *List) publishCalculatedUids(committedUidsTime uint64, uids []uint64) bool {
 	l.Lock()
 	defer l.Unlock()
 
-	if !l.mutationMap.needsUidWarm() || l.mutationMap.committedUidsTime != committedUidsTime {
+	if l.mutationMap == nil || l.mutationMap.isUidsCalculated {
+		return false
+	}
+	if l.mutationMap.currentEntries != nil || l.mutationMap.committedUidsTime != committedUidsTime {
+		l.throttleUidWarm()
 		return false
 	}
 
 	l.mutationMap.calculatedUids = uids
 	l.mutationMap.isUidsCalculated = true
+	l.uidWarmNotBefore.Store(0)
 	return true
 }
 
