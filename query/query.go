@@ -278,6 +278,8 @@ type SubGraph struct {
 	// SrcUIDs is a list of unique source UIDs. They are always copies of destUIDs
 	// of parent nodes in GraphQL structure.
 	SrcUIDs *pb.List
+	// Number of additional source UIDs processed across pages, for query metrics.
+	extraUIDs uint64
 	// SrcFunc specified using func. Should only be non-nil at root. At other levels,
 	// filters are used.
 	SrcFunc *Function
@@ -2174,6 +2176,7 @@ func ProcessGraph(ctx context.Context, sg, parent *SubGraph, rch chan error) {
 		return
 	}
 	var err error
+	var pageEdges bool
 	switch {
 	case parent == nil && sg.SrcFunc != nil && sg.SrcFunc.Name == "uid":
 		// I'm root and I'm using some variable that has been populated.
@@ -2256,6 +2259,10 @@ func ProcessGraph(ctx context.Context, sg, parent *SubGraph, rch chan error) {
 				rch <- err
 				return
 			}
+			pageEdges = parent != nil && sg.canPageFilteredEdges()
+			if pageEdges {
+				taskQuery.First = filterPageSize
+			}
 			result, err := worker.ProcessTaskOverNetwork(ctx, taskQuery)
 			switch {
 			case err != nil && strings.Contains(err.Error(), worker.ErrNonExistentTabletMessage):
@@ -2307,8 +2314,14 @@ func ProcessGraph(ctx context.Context, sg, parent *SubGraph, rch chan error) {
 		}
 	}
 
-	// Run filters if any.
-	if len(sg.Filters) > 0 {
+	// Short lists can use the normal filter and pagination without any further reads.
+	pageEdges = pageEdges && hasFullPage(sg.uidMatrix)
+	if pageEdges {
+		if err := sg.pageFilteredEdges(ctx, worker.ProcessTaskOverNetwork); err != nil {
+			rch <- err
+			return
+		}
+	} else if len(sg.Filters) > 0 {
 		// Run all filters in parallel.
 		filterChan := make(chan error, len(sg.Filters))
 		for _, filter := range sg.Filters {
@@ -2373,9 +2386,8 @@ func ProcessGraph(ctx context.Context, sg, parent *SubGraph, rch chan error) {
 	}
 
 	if len(sg.Params.Order) == 0 && len(sg.Params.FacetsOrder) == 0 {
-		// for `has` function when there is no filtering and ordering, we fetch
-		// correct paginated results so no need to apply pagination here.
-		if !(len(sg.Filters) == 0 && sg.SrcFunc != nil && sg.SrcFunc.Name == "has") {
+		// Paged edges and unfiltered has() already have their final per-row limits.
+		if !pageEdges && !(len(sg.Filters) == 0 && sg.SrcFunc != nil && sg.SrcFunc.Name == "has") {
 			// There is no ordering. Just apply pagination and return.
 			if err = sg.applyPagination(ctx); err != nil {
 				rch <- err
@@ -3139,7 +3151,7 @@ func calculateMetrics(sg *SubGraph, metrics map[string]uint64) {
 	// Skip internal nodes.
 	if !sg.IsInternal() {
 		// Add the number of SrcUIDs. This is the number of uids processed by this attribute.
-		metrics[sg.Attr] += uint64(len(sg.SrcUIDs.GetUids()))
+		metrics[sg.Attr] += uint64(len(sg.SrcUIDs.GetUids())) + sg.extraUIDs
 	}
 	// Add all the uids gathered by filters.
 	for _, filter := range sg.Filters {
