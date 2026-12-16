@@ -60,7 +60,8 @@ type Options struct {
 	GraphQLDebug bool
 
 	// feature flags
-	NormalizeCompatibilityMode string
+	NormalizeCompatibilityMode   string
+	EnableFilteredEdgePagination bool
 }
 
 // Config stores the global instance of this package's options.
