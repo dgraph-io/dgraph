@@ -7,20 +7,22 @@ package query
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
-	"strings"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dgraph-io/dgraph/v25/algo"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
-	"github.com/dgraph-io/dgraph/v25/worker"
 )
 
 // Bound the first read even on high-degree edges. Larger limits use the ordinary plan.
 const filterPageSize = 128
 
-// A literal equality test depends only on the candidate UID at this read timestamp.
-// In UID order, no later match can displace an earlier one in the same row.
+// These checks establish the query shape. The worker serving the filter must
+// also confirm that its plan is independent of the number of candidates.
 func (sg *SubGraph) canPageFilteredEdges() bool {
 	return sg.isUIDTraversal() &&
 		sg.hasSmallForwardLimit() &&
@@ -92,46 +94,84 @@ func hasFullPage(rows []*pb.List) bool {
 
 type pageTask func(context.Context, *pb.Query) (*pb.Result, error)
 
-// pageFilteredEdges starts with the first page already read by ProcessGraph.
+var errPagePlanUnconfirmed = errors.New("worker did not confirm the page plan")
+
+// Keep speculative results out of the query graph. An older worker ignores
+// unknown request fields, so each extension requires a positive acknowledgement.
+// If any page cannot be used, run the original plan at the same read timestamp.
+func (sg *SubGraph) processFilteredEdge(ctx context.Context, task *pb.Query, run pageTask) (
+	*pb.Result, bool, error) {
+	task.First = filterPageSize
+	result, err := run(ctx, task)
+	// The regular filter already sees the complete candidate set on short rows.
+	if err != nil || !hasFullPage(result.UidMatrix) {
+		return result, false, err
+	}
+	result.UidMatrix, err = sg.pageFilteredEdges(ctx, result.UidMatrix, run)
+	if err == nil {
+		return result, true, nil
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	code := status.Code(err)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		code == codes.Canceled || code == codes.DeadlineExceeded {
+		return nil, false, err
+	}
+	// The first task might still be in use by a hedged RPC. Build a fresh one.
+	full, err := createTaskQuery(ctx, sg)
+	if err != nil {
+		return nil, false, err
+	}
+	sg.extraUIDs += uint64(len(sg.SrcUIDs.Uids))
+	result, err = run(ctx, full)
+	return result, false, err
+}
+
 // Each round sends one edge task for unfinished parents and one filter task for
 // the union of their candidates. Neither task fans out per parent.
-func (sg *SubGraph) pageFilteredEdges(ctx context.Context, run pageTask) error {
+func (sg *SubGraph) pageFilteredEdges(ctx context.Context, rows []*pb.List, run pageTask) (
+	[]*pb.List, error) {
 	f := sg.Filters[0]
-	rows, candidates := sg.uidMatrix, sg.DestUIDs
 	if len(rows) != len(sg.SrcUIDs.Uids) {
-		return fmt.Errorf("expected %d UID rows, got %d", len(sg.SrcUIDs.Uids), len(rows))
+		return nil, fmt.Errorf("expected %d UID rows, got %d", len(sg.SrcUIDs.Uids), len(rows))
 	}
-	sg.uidMatrix = make([]*pb.List, len(rows))
+	accepted := make([]*pb.List, len(rows))
 	active := make([]int, len(rows))
 	for i := range rows {
 		active[i] = i
-		sg.uidMatrix[i] = &pb.List{}
+		accepted[i] = &pb.List{}
 	}
 
 	// Grow geometrically, then read the tail in one task. This caps round trips
 	// even if the predicate is very selective or never matches.
-	size, skipped := filterPageSize, 0
-	for len(candidates.Uids) > 0 {
+	size := filterPageSize
+	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		f.extraUIDs += uint64(len(f.SrcUIDs.GetUids()))
-		f.SrcUIDs = candidates
+		candidates := algo.MergeSorted(rows)
+		if len(candidates.Uids) == 0 {
+			break
+		}
 		filter, err := createTaskQuery(ctx, f)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		filter.FilterPage = true
+		filter.UidList = candidates
+		f.extraUIDs += uint64(len(candidates.Uids))
 		result, err := run(ctx, filter)
 		if err != nil {
-			if size == filterPageSize && strings.Contains(err.Error(), worker.ErrNonExistentTabletMessage) {
-				f.UnknownAttr = true
-				break
-			}
-			return err
+			return nil, err
+		}
+		if !result.PagePlanConfirmed {
+			return nil, errPagePlanUnconfirmed
 		}
 		matches := algo.MergeSorted(result.UidMatrix)
 		next := active[:0]
-		var after uint64
+		var cursors []uint64
 		for i, row := range rows {
 			idx := active[i]
 			full := len(row.Uids) == size && size != math.MaxInt32
@@ -140,12 +180,12 @@ func (sg *SubGraph) pageFilteredEdges(ctx context.Context, run pageTask) error {
 				last = row.Uids[len(row.Uids)-1]
 			}
 			algo.IntersectWith(row, matches, row)
-			dst := sg.uidMatrix[idx]
+			dst := accepted[idx]
 			n := min(len(row.Uids), sg.Params.Count-len(dst.Uids))
 			dst.Uids = append(dst.Uids, row.Uids[:n]...)
 			if full && len(dst.Uids) < sg.Params.Count {
 				next = append(next, idx)
-				after = last
+				cursors = append(cursors, last)
 			}
 		}
 		active = next
@@ -153,35 +193,22 @@ func (sg *SubGraph) pageFilteredEdges(ctx context.Context, run pageTask) error {
 			break
 		}
 
-		// A task has a single after cursor. With several parents, keep the
-		// batched read and skip their common prefix length before filtering.
-		// Once only one remains, seek straight past its last scanned UID.
-		skipped += size
-		if len(active) == 1 {
-			skipped = 0
-		} else {
-			after = sg.Params.AfterUID
-		}
-		// With no hits on the first page, try the entire tail next
-		// to avoid more round trips for a predicate that never matches.
-		if size < 16*filterPageSize && !(size == filterPageSize && len(matches.Uids) == 0) {
+		// After a miss, read the tail at once rather than pay for more rounds.
+		if size < 16*filterPageSize && len(matches.Uids) > 0 {
 			size *= 4
 		} else {
 			size = math.MaxInt32
 		}
-		rows, err = sg.readEdgePage(ctx, run, active, after, size, skipped)
+		rows, err = sg.readEdgePage(ctx, run, active, cursors, size)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		candidates = algo.MergeSorted(rows)
 	}
-	sg.DestUIDs = algo.MergeSorted(sg.uidMatrix)
-	f.DestUIDs = sg.DestUIDs
-	return nil
+	return accepted, nil
 }
 
 func (sg *SubGraph) readEdgePage(ctx context.Context, run pageTask, active []int,
-	after uint64, size, skipped int) ([]*pb.List, error) {
+	cursors []uint64, size int) ([]*pb.List, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -189,27 +216,28 @@ func (sg *SubGraph) readEdgePage(ctx context.Context, run pageTask, active []int
 	if err != nil {
 		return nil, err
 	}
-	// The already accepted rows are not part of this worker request.
 	task.Order = nil
-	task.AfterUid = after
-	task.First = int32(min(int64(size)+int64(skipped), math.MaxInt32))
+	task.AfterUid = cursors[0]
+	task.First = int32(size)
 	task.UidList = &pb.List{Uids: make([]uint64, len(active))}
 	for i, idx := range active {
 		task.UidList.Uids[i] = sg.SrcUIDs.Uids[idx]
+		// A common cursor (including a single parent) needs no wire extension.
+		if cursors[i] != cursors[0] {
+			task.AfterUid = 0
+			task.AfterUids = cursors
+		}
 	}
 	sg.extraUIDs += uint64(len(active))
 	page, err := run(ctx, task)
 	if err != nil {
 		return nil, err
 	}
+	if len(task.AfterUids) != 0 && !page.PagePlanConfirmed {
+		return nil, errPagePlanUnconfirmed
+	}
 	if len(page.UidMatrix) != len(active) {
 		return nil, fmt.Errorf("expected %d UID rows, got %d", len(active), len(page.UidMatrix))
-	}
-	for _, row := range page.UidMatrix {
-		if len(row.Uids) < skipped {
-			return nil, fmt.Errorf("UID list shrank while paging at read timestamp %d", sg.ReadTs)
-		}
-		row.Uids = row.Uids[skipped:]
 	}
 	return page.UidMatrix, nil
 }

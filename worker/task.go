@@ -859,6 +859,8 @@ func (qs *queryState) handleUidPostings(
 		x.AssertTrue(start%width == 0)
 		out := &pb.Result{}
 		outputs[start/width] = out
+		// The cursor varies by row, but opts is shared by all goroutines.
+		rowOpts := opts
 
 		for i := start; i < end; i++ {
 			if i%100 == 0 {
@@ -997,7 +999,10 @@ func (qs *queryState) handleUidPostings(
 				if i == 0 {
 					span.AddEvent("default no facets")
 				}
-				uidList, err := pl.Uids(opts)
+				if len(q.AfterUids) != 0 {
+					rowOpts.AfterUid = q.AfterUids[i]
+				}
+				uidList, err := pl.Uids(rowOpts)
 				if err != nil {
 					return err
 				}
@@ -1112,7 +1117,16 @@ func (qs *queryState) helpProcessTask(ctx context.Context, q *pb.Query, gid uint
 	out := new(pb.Result)
 	attr := q.Attr
 
+	if len(q.AfterUids) != 0 && (len(q.AfterUids) != len(q.UidList.GetUids()) ||
+		q.SrcFunc != nil || q.AfterUid != 0 || q.DoCount || q.FacetParam != nil || q.FacetsFilter != nil) {
+		return nil, errors.New("after_uids requires one cursor per source UID on a plain UID traversal")
+	}
 	srcFn, err := parseSrcFn(ctx, q)
+	if err == errUnsupportedFilterPage {
+		// A normal response without confirmation tells the coordinator to
+		// retry the complete filter, without triggering replica failover.
+		return out, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1145,6 +1159,10 @@ func (qs *queryState) helpProcessTask(ctx context.Context, q *pb.Query, gid uint
 	}
 	out.List = schema.State().IsList(attr)
 	srcFn.atype = typ
+
+	if len(q.AfterUids) != 0 && typ != types.UidID {
+		return nil, errors.New("after_uids requires a UID predicate")
+	}
 
 	// Reverse attributes might have more than 1 results even if the original attribute
 	// is not a list.
@@ -1234,6 +1252,7 @@ func (qs *queryState) helpProcessTask(ctx context.Context, q *pb.Query, gid uint
 	}
 
 	out.IntersectDest = srcFn.intersectDest
+	out.PagePlanConfirmed = q.FilterPage || len(q.AfterUids) != 0
 	return out, nil
 }
 
@@ -1954,11 +1973,20 @@ func planForEqFilter(fc *functionContext, pred string, uidlist []uint64) {
 	fc.n = len(fc.tokens)
 }
 
+var errUnsupportedFilterPage = errors.New("filter plan depends on the candidate list")
+
 func parseSrcFn(ctx context.Context, q *pb.Query) (*functionContext, error) {
 	fnType, f := parseFuncType(q.SrcFunc)
 	attr := q.Attr
 	fc := &functionContext{fnType: fnType, fname: f}
 	isIndexedAttr := schema.State().IsIndexed(ctx, attr)
+	// planForEqFilter may switch between index tokens and value comparisons
+	// as the page size changes. Only the serving worker knows its current
+	// schema, and only unindexed equality always uses direct comparisons.
+	if q.FilterPage && (isIndexedAttr || fnType != compareAttrFn || f != eq ||
+		len(q.UidList.GetUids()) == 0 || len(q.Langs) != 0 || len(q.AfterUids) != 0) {
+		return nil, errUnsupportedFilterPage
+	}
 	var err error
 
 	t, err := schema.State().TypeOf(attr)

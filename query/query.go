@@ -278,7 +278,7 @@ type SubGraph struct {
 	// SrcUIDs is a list of unique source UIDs. They are always copies of destUIDs
 	// of parent nodes in GraphQL structure.
 	SrcUIDs *pb.List
-	// Number of additional source UIDs processed across pages, for query metrics.
+	// Additional source UIDs sent to page tasks, including those that fell back.
 	extraUIDs uint64
 	// SrcFunc specified using func. Should only be non-nil at root. At other levels,
 	// filters are used.
@@ -2259,11 +2259,12 @@ func ProcessGraph(ctx context.Context, sg, parent *SubGraph, rch chan error) {
 				rch <- err
 				return
 			}
-			pageEdges = x.Config.EnableFilteredEdgePagination && parent != nil && sg.canPageFilteredEdges()
-			if pageEdges {
-				taskQuery.First = filterPageSize
+			var result *pb.Result
+			if x.Config.EnableFilteredEdgePagination && parent != nil && sg.canPageFilteredEdges() {
+				result, pageEdges, err = sg.processFilteredEdge(ctx, taskQuery, worker.ProcessTaskOverNetwork)
+			} else {
+				result, err = worker.ProcessTaskOverNetwork(ctx, taskQuery)
 			}
-			result, err := worker.ProcessTaskOverNetwork(ctx, taskQuery)
 			switch {
 			case err != nil && strings.Contains(err.Error(), worker.ErrNonExistentTabletMessage):
 				sg.UnknownAttr = true
@@ -2314,13 +2315,8 @@ func ProcessGraph(ctx context.Context, sg, parent *SubGraph, rch chan error) {
 		}
 	}
 
-	// Short lists can use the normal filter and pagination without any further reads.
-	pageEdges = pageEdges && hasFullPage(sg.uidMatrix)
 	if pageEdges {
-		if err := sg.pageFilteredEdges(ctx, worker.ProcessTaskOverNetwork); err != nil {
-			rch <- err
-			return
-		}
+		sg.Filters[0].DestUIDs = sg.DestUIDs
 	} else if len(sg.Filters) > 0 {
 		// Run all filters in parallel.
 		filterChan := make(chan error, len(sg.Filters))

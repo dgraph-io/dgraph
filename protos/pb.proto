@@ -63,6 +63,11 @@ message Query {
 
   SortMessage order = 17; // Order of the query. It will be used to help reduce the amount of computation
 	// required to fetch the results.
+
+  // Only evaluate this filter if its plan is independent of the candidate page size.
+  bool filter_page = 18;
+  // Exclusive cursor per source UID for a batched edge read, overriding after_uid.
+  repeated fixed64 after_uids = 19;
 }
 
 message ValueList {
@@ -82,6 +87,8 @@ message Result {
   repeated LangList lang_matrix = 6;
   bool list = 7;
   map<string, uint64> vector_metrics = 8;
+  // Confirms filter_page or after_uids was applied. Older workers leave this false.
+  bool page_plan_confirmed = 9;
 }
 
 message Order {
