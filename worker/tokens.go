@@ -147,8 +147,14 @@ func pickFactoryCreateSpec(ctx context.Context, attr string) (*tok.FactoryCreate
 // getInequalityTokens gets tokens ge/le/between compared to given tokens using the first sortable
 // index that is found for the predicate.
 // In case of ge/gt/le/lt/eq len(ineqValues) should be 1, else(between) len(ineqValues) should be 2.
+//
+// maxTokens bounds the work done on behalf of a caller that has no use for more tokens than that,
+// e.g. a filter over few uids, which compares values directly once the index would give more keys
+// than uids. The scan stops as soon as it holds more than maxTokens tokens, so the result is then
+// a prefix of the full list that is still longer than maxTokens. A negative maxTokens means no
+// bound.
 func getInequalityTokens(ctx context.Context, readTs uint64, attr, f, lang string,
-	ineqValues []types.Val) ([]string, []string, error) {
+	ineqValues []types.Val, maxTokens int) ([]string, []string, error) {
 
 	tokenizer, err := pickTokenizer(ctx, attr, f)
 	if err != nil {
@@ -214,6 +220,9 @@ func getInequalityTokens(ctx context.Context, readTs uint64, attr, f, lang strin
 	var out []string
 LOOP:
 	for itr.Seek(seekKey); itr.Valid(); itr.Next() {
+		if maxTokens >= 0 && len(out) > maxTokens {
+			break
+		}
 		item := itr.Item()
 		key := item.Key()
 		k, err := x.Parse(key)
