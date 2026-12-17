@@ -36,6 +36,7 @@ func filteredEdge(t *testing.T, edge string) *SubGraph {
 func TestCanPageFilteredEdges(t *testing.T) {
 	for _, edge := range []string{
 		"friend(first: 10) @filter(eq(score, 1))",
+		"friend(first: 128) @filter(eq(score, 1))",
 		"~friend(first: 2, after: 0x5) @filter(eq(score, [1, 2]))",
 	} {
 		require.True(t, filteredEdge(t, edge).canPageFilteredEdges(), edge)
@@ -44,7 +45,8 @@ func TestCanPageFilteredEdges(t *testing.T) {
 		"friend(first: 10)",
 		"friend @filter(eq(score, 1))",
 		"friend(first: -1) @filter(eq(score, 1))",
-		"friend(first: 1000) @filter(eq(score, 1))",
+		"friend(first: 129) @filter(eq(score, 1))",
+		"friend(first: 1) @filter(gt(score, 1))",
 		"friend(first: 1, offset: 2) @filter(eq(score, 1))",
 		"friend(first: 1, orderasc: score) @filter(eq(score, 1))",
 		"friend(first: 1) @filter(eq(score, 1)) @facets",

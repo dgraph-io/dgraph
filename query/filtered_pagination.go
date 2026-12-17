@@ -22,21 +22,55 @@ const filterPageSize = 128
 // A literal equality test depends only on the candidate UID at this read timestamp.
 // In UID order, no later match can displace an earlier one in the same row.
 func (sg *SubGraph) canPageFilteredEdges() bool {
+	return sg.isUIDTraversal() &&
+		sg.hasSmallForwardLimit() &&
+		sg.supportsEarlyTermination() &&
+		sg.hasSimpleEqualityFilter()
+}
+
+func (sg *SubGraph) isUIDTraversal() bool {
+	return sg.SrcFunc == nil && len(sg.Children) > 0 && len(sg.SrcUIDs.GetUids()) > 0
+}
+
+func (sg *SubGraph) hasSmallForwardLimit() bool {
 	p := &sg.Params
-	if sg.SrcFunc != nil || len(sg.Children) == 0 || len(sg.SrcUIDs.GetUids()) == 0 ||
-		p.Count <= 0 || p.Count > filterPageSize || p.Offset != 0 || p.DoCount ||
-		len(p.Langs) != 0 || len(p.NeedsVar) != 0 ||
-		len(p.Order) != 0 || len(p.FacetsOrder) != 0 || p.Facet != nil || sg.facetsFilter != nil ||
-		p.IsGroupBy || p.Recurse || p.Shortest || p.IgnoreReflex || p.Expand != "" ||
-		(p.Cascade != nil && len(p.Cascade.Fields) != 0) ||
-		sg.FilterOp != "" || len(sg.Filters) != 1 {
+	return p.Count > 0 && p.Count <= filterPageSize && p.Offset == 0 && !p.DoCount
+}
+
+func (sg *SubGraph) supportsEarlyTermination() bool {
+	p := &sg.Params
+	// With explicit ordering, later candidates can displace earlier matches.
+	if len(p.Order) > 0 || len(p.FacetsOrder) > 0 {
+		return false
+	}
+	// The paged path only tracks UIDs and cannot keep facets aligned.
+	if p.Facet != nil || sg.facetsFilter != nil {
+		return false
+	}
+	// Cascade can remove matches after child evaluation.
+	if p.Cascade != nil && len(p.Cascade.Fields) > 0 {
+		return false
+	}
+	if p.IsGroupBy || p.Recurse || p.Shortest || p.IgnoreReflex || p.Expand != "" {
+		return false
+	}
+	return len(p.Langs) == 0 && len(p.NeedsVar) == 0
+}
+
+func (sg *SubGraph) hasSimpleEqualityFilter() bool {
+	if sg.FilterOp != "" || len(sg.Filters) != 1 {
 		return false
 	}
 	f := sg.Filters[0]
 	fn := f.SrcFunc
-	if fn == nil || fn.Name != "eq" || fn.IsCount || fn.IsLenVar || fn.IsValueVar ||
-		len(fn.Args) == 0 || len(f.Params.NeedsVar) != 0 || len(f.Params.Langs) != 0 ||
-		f.Attr == "dgraph.type" || f.Attr == "" || len(f.Filters) != 0 {
+	if fn == nil || fn.Name != "eq" || len(fn.Args) == 0 {
+		return false
+	}
+	if fn.IsCount || fn.IsLenVar || fn.IsValueVar {
+		return false
+	}
+	if f.Attr == "" || f.Attr == "dgraph.type" || len(f.Filters) > 0 ||
+		len(f.Params.NeedsVar) > 0 || len(f.Params.Langs) > 0 {
 		return false
 	}
 	for _, arg := range fn.Args {
