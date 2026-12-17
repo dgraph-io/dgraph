@@ -982,6 +982,14 @@ func (l *List) getMutation(startTs uint64) []byte {
 	return nil
 }
 
+// mutationEmptied returns true if the transaction has a mutation layer for this list that holds no postings.
+func (l *List) mutationEmptied(startTs uint64) bool {
+	l.RLock()
+	defer l.RUnlock()
+	pl := l.mutationMap.get(startTs)
+	return pl != nil && len(pl.Postings) == 0
+}
+
 func getLengthDelta(op uint32) int {
 	if op == Del {
 		return -1

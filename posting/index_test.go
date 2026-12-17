@@ -615,3 +615,34 @@ func TestNeedsListTypeRebuild(t *testing.T) {
 	require.False(t, rebuild)
 	require.Error(t, err)
 }
+
+// A SET followed by a DEL of the same uid in one transaction, with Update() between the two mutations (as when
+// the transaction spans two /mutate calls), must leave nothing behind on a count-indexed list.
+func TestCountDeleteOwnSetAcrossMutations(t *testing.T) {
+	require.NoError(t, pstore.DropAll())
+	MemLayerInstance.clear()
+	require.NoError(t, schema.ParseBytes([]byte("testcountown: [uid] @count @reverse ."), 1))
+	attr := x.AttrInRootNamespace("testcountown")
+
+	startTs, commitTs := uint64(10), uint64(11)
+	txn := Oracle().RegisterStartTs(startTs)
+	for _, op := range []pb.DirectedEdge_Op{pb.DirectedEdge_SET, pb.DirectedEdge_DEL} {
+		l, err := txn.Get(x.DataKey(attr, 1))
+		require.NoError(t, err)
+		edge := &pb.DirectedEdge{ValueId: 23, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+		require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
+		txn.Update()
+	}
+	txn.UpdateCachedKeys(commitTs)
+	writer := NewTxnWriter(pstore)
+	require.NoError(t, txn.CommitToDisk(writer, commitTs))
+	require.NoError(t, writer.Flush())
+
+	for _, key := range [][]byte{x.DataKey(attr, 1), x.ReverseKey(attr, 23)} {
+		l, err := GetNoStore(key, 12)
+		require.NoError(t, err)
+		uids, err := l.Uids(ListOptions{ReadTs: 12})
+		require.NoError(t, err)
+		require.Empty(t, uids.Uids)
+	}
+}
