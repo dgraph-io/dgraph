@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/dgraph/v25/posting"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/schema"
@@ -20,42 +19,54 @@ import (
 )
 
 func TestFilteredPageWorker(t *testing.T) {
-	ctx := context.Background()
-	db, err := badger.OpenManaged(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.Close()) }()
-	posting.Init(db, 0, false)
-	defer posting.Cleanup()
-	require.NoError(t, schema.ParseBytes([]byte(`
+	const ns = 9925 // Keep the suite's shared schema intact.
+	ctx := x.AttachNamespace(context.Background(), ns)
+	if schema.State() == nil {
+		schema.Init(nil)
+	}
+	parsed, err := schema.ParseWithNamespace(`
 		page.link: [uid] .
 		page.label: string .
 		page.indexed: string @index(trigram) .
-	`), 1))
-	link := x.AttrInRootNamespace("page.link")
-	label := x.AttrInRootNamespace("page.label")
-	txn := posting.NewTxn(5)
+	`, ns)
+	require.NoError(t, err)
+	defer schema.State().DeletePredsForNs(ns)
+	for _, pred := range parsed.Preds {
+		schema.State().Set(pred.Predicate, pred)
+	}
+
+	// The integration suite owns the process-wide posting store. Keep all
+	// fixture data, including empty rows, in this query's local cache.
+	link := x.NamespaceAttr(ns, "page.link")
+	label := x.NamespaceAttr(ns, "page.label")
+	txn := posting.NewTxn(10)
+	qs := &queryState{cache: posting.NewLocalCache(txn.StartTs)}
 	const parents = 512 // Enough to split the edge task across two goroutines.
-	for _, parent := range []uint64{1, parents} {
+	for parent := uint64(1); parent <= parents; parent++ {
+		list, err := qs.cache.GetFromDelta(x.DataKey(link, parent))
+		require.NoError(t, err)
+		if parent != 1 && parent != parents {
+			continue
+		}
 		for _, uid := range []uint64{10, 20, 30, 40} {
-			require.NoError(t, runMutation(ctx, &pb.DirectedEdge{
+			require.NoError(t, list.AddMutationWithIndex(ctx, &pb.DirectedEdge{
 				Entity: parent, Attr: link, ValueId: uid, ValueType: pb.Posting_UID,
 				Op: pb.DirectedEdge_SET,
 			}, txn))
 		}
 	}
-	require.NoError(t, runMutation(ctx, &pb.DirectedEdge{
-		Entity: 10, Attr: label, Value: []byte("abc"), ValueType: pb.Posting_STRING,
-		Op: pb.DirectedEdge_SET,
-	}, txn))
-	txn.Update()
-	writer := posting.NewTxnWriter(db)
-	require.NoError(t, txn.CommitToDisk(writer, 7))
-	require.NoError(t, writer.Flush())
-	qs := &queryState{cache: posting.NoCache(10)}
+	for uid, value := range map[uint64]string{10: "abc", 20: "other"} {
+		list, err := qs.cache.GetFromDelta(x.DataKey(label, uid))
+		require.NoError(t, err)
+		require.NoError(t, list.AddMutationWithIndex(ctx, &pb.DirectedEdge{
+			Entity: uid, Attr: label, Value: []byte(value), ValueType: pb.Posting_STRING,
+			Op: pb.DirectedEdge_SET,
+		}, txn))
+	}
 
 	t.Run("only unindexed equality confirms a page", func(t *testing.T) {
 		q := &pb.Query{
-			ReadTs: 10, Attr: label, UidList: &pb.List{Uids: []uint64{10, 20}},
+			ReadTs: txn.StartTs, Attr: label, UidList: &pb.List{Uids: []uint64{10, 20}},
 			SrcFunc: &pb.SrcFunction{Name: "eq", Args: []string{"abc", "xy"}},
 		}
 		ordinary, err := qs.helpProcessTask(ctx, q, 1)
@@ -68,7 +79,7 @@ func TestFilteredPageWorker(t *testing.T) {
 		require.True(t, paged.PagePlanConfirmed)
 		require.Equal(t, ordinary.UidMatrix, paged.UidMatrix)
 
-		q.Attr = x.AttrInRootNamespace("page.indexed")
+		q.Attr = x.NamespaceAttr(ns, "page.indexed")
 		for _, n := range []int{2, 128, 130} {
 			q.UidList.Uids = make([]uint64, n)
 			for i := range q.UidList.Uids {
@@ -83,7 +94,7 @@ func TestFilteredPageWorker(t *testing.T) {
 
 	t.Run("per-source cursors", func(t *testing.T) {
 		q := &pb.Query{
-			ReadTs: 10, Attr: link, UidList: &pb.List{Uids: make([]uint64, parents)},
+			ReadTs: txn.StartTs, Attr: link, UidList: &pb.List{Uids: make([]uint64, parents)},
 			AfterUids: make([]uint64, parents), First: 1,
 		}
 		for i := range parents {
