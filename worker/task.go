@@ -2043,9 +2043,15 @@ func parseSrcFn(ctx context.Context, q *pb.Query) (*functionContext, error) {
 			if !generateIneqTokens {
 				continue
 			}
+			// With a uid list, more tokens than uids means the index is dropped below and the
+			// values are compared instead, so there is no point in listing more keys than that.
+			maxTokens := -1
+			if q.UidList != nil && fc.fname != eq {
+				maxTokens = len(q.UidList.Uids)
+			}
 			// Get tokens ge/le ineqValueToken.
 			if tokens, fc.ineqValueToken, err = getInequalityTokens(ctx, q.ReadTs, attr, f, lang,
-				ineqValues); err != nil {
+				ineqValues, maxTokens); err != nil {
 				return nil, err
 			}
 			if len(tokens) == 0 {
