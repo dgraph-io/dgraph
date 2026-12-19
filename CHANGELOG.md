@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 to [Semantic Versioning](https://semver.org). When adding a new entry, please use the entries below
 as a guide.
 
+## [v25.5.2] - 2026-12-19
+
+[v25.5.2]: https://github.com/dgraph-io/dgraph/compare/v25.5.1...v25.5.2
+
+- **Security**
+  - Address GHSA-m7xp-v95r-w286 / CVE-2026-142181 — Zero's debug endpoints returned the process
+    command line, including the `--security` token if that was passed as a flag. Zero now serves
+    the same filtered handler as Alpha: `/debug/pprof/cmdline` returns 404 and `/debug/vars` no
+    longer includes the command line.
+  - Address GHSA-h947-p36f-4g3r — the external-snapshot import RPCs on Alpha's gRPC port did not
+    require cluster-admin authority. This improves on the fix for CVE-2026-54061.
+
+    > **WARNING** With ACL disabled, `dgraph import` now works only when run on the same system, or
+    > from another system whose network address is in the Alpha's `--security` whitelist. With ACL
+    > enabled, only a guardian of the root namespace can run an import.
+
+  - Address GHSA-874p-4jmf-wqx2 — with TLS enabled, a plain HTTP connection could reach endpoints
+    beyond `/health`. Only `/health` now supports plain HTTP when TLS is configured.
+
 ## [v25.5.0] - 2026-10-14
 
 [v25.5.0]: https://github.com/dgraph-io/dgraph/compare/v25.4.1...v25.5.0
