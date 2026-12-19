@@ -470,11 +470,23 @@ func (l *loader) processFile(ctx context.Context, fs filestore.FileStore, filena
 func (l *loader) processLoadFile(ctx context.Context, rd *bufio.Reader, ck chunker.Chunker) error {
 	nqbuf := ck.NQuads()
 	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	defer close(done)
 	// Spin a goroutine to push NQuads to mutation channel.
 	go func() {
 		var err error
 		defer func() {
 			errCh <- err
+			for {
+				select {
+				case _, ok := <-nqbuf.Ch():
+					if !ok {
+						return
+					}
+				case <-done:
+					return
+				}
+			}
 		}()
 		buffer := make([]*api.NQuad, 0, opt.bufferSize*opt.batchSize)
 
@@ -511,7 +523,17 @@ func (l *loader) processLoadFile(ctx context.Context, rd *bufio.Reader, ck chunk
 			}
 		}
 
-		for nqs := range nqbuf.Ch() {
+		for {
+			var nqs []*api.NQuad
+			var ok bool
+			select {
+			case nqs, ok = <-nqbuf.Ch():
+			case <-done:
+				return
+			}
+			if !ok {
+				break
+			}
 			if len(nqs) == 0 {
 				continue
 			}
@@ -536,7 +558,7 @@ func (l *loader) processLoadFile(ctx context.Context, rd *bufio.Reader, ck chunk
 				// figure out its processing.
 				// Currently, this option works with data loading in the logged-in namespace.
 				// TODO(Naman): Add a test for a case when it works and when it doesn't.
-				if err := l.upsertUids(nqs); err != nil {
+				if err = l.upsertUids(nqs); err != nil {
 					return
 				}
 			}
@@ -572,6 +594,13 @@ func (l *loader) processLoadFile(ctx context.Context, rd *bufio.Reader, ck chunk
 		// containing opt.batchSize entries) and sends the batches to the loader.reqs channel (see
 		// above).
 		if oerr := ck.Parse(chunkBuf); oerr != nil {
+			select {
+			case err := <-errCh:
+				if err != nil {
+					return err
+				}
+			default:
+			}
 			return errors.Wrap(oerr, "During parsing chunk in processLoadFile")
 		}
 		if err == io.EOF {

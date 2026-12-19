@@ -31,7 +31,6 @@ import (
 	"github.com/dgraph-io/dgraph/v25/tok"
 	"github.com/dgraph-io/dgraph/v25/types"
 	"github.com/dgraph-io/dgraph/v25/x"
-	"github.com/dgraph-io/dgraph/v25/xidmap"
 )
 
 // batchMutationOptions sets the clients batch mode to Pending number of buffers each of Size.
@@ -48,13 +47,22 @@ type batchMutationOptions struct {
 	Ctx context.Context
 }
 
+// xidAllocator is the part of *xidmap.XidMap that the loader uses.
+type xidAllocator interface {
+	AssignUid(xid string) (uint64, bool)
+	CheckUid(xid string) bool
+	SetUid(xid string, uid uint64)
+	BumpTo(uid uint64)
+	Flush() error
+}
+
 // loader is the data structure held by the user program for all interactions with the Dgraph
 // server.  After making grpc connection a new Dgraph is created by function NewDgraphClient.
 type loader struct {
 	opts batchMutationOptions
 
 	dc         *dgo.Dgraph
-	alloc      *xidmap.XidMap
+	alloc      xidAllocator
 	db         *badger.DB
 	requestsWg sync.WaitGroup
 	// If we retry a request, we add one to retryRequestsWg.
