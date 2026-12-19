@@ -114,7 +114,7 @@ func TestExtSnapshotStreamAuthZACL(t *testing.T) {
 	_, err = dc.UpdateExtSnapshotStreamingState(context.Background(),
 		&api.UpdateExtSnapshotStreamingStateRequest{Start: true})
 	require.Error(t, err)
-	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
 
 	// Unauthenticated streaming is denied, and the canary survives.
 	attemptDoneOnlyStream(t, context.Background(), dc, 1)
@@ -226,4 +226,67 @@ func attemptDoneOnlyStream(t *testing.T, ctx context.Context, dc api.DgraphClien
 			return
 		}
 	}
+}
+
+func requireExtSnapshotDenied(t *testing.T, ctx context.Context, dc api.DgraphClient) {
+	for _, req := range []*api.UpdateExtSnapshotStreamingStateRequest{
+		{Start: true},
+		{Finish: true, DropData: true},
+	} {
+		_, err := dc.UpdateExtSnapshotStreamingState(ctx, req)
+		require.Equal(t, codes.PermissionDenied, status.Code(err), "%+v", req)
+	}
+}
+
+// TestExtSnapshotDeniedOutsideWhitelist covers ACL off with no token: a caller outside the
+// whitelist can neither arm an import nor drop the data.
+func TestExtSnapshotDeniedOutsideWhitelist(t *testing.T) {
+	conf := dgraphtest.NewClusterConfig().WithNumAlphas(1).WithNumZeros(1).WithReplicas(1).
+		WithWhitelist("192.0.2.0/24")
+	c, err := dgraphtest.NewLocalCluster(conf)
+	require.NoError(t, err)
+	defer func() { c.Cleanup(t.Failed()) }()
+	require.NoError(t, c.Start())
+
+	gc, cleanup, err := c.Client()
+	require.NoError(t, err)
+	defer cleanup()
+	require.NoError(t, waitForClusterReady(t, c, gc, 60*time.Second))
+	_, err = gc.Mutate(&api.Mutation{SetNquads: []byte(`_:a <name> "canary" .`), CommitNow: true})
+	require.NoError(t, err)
+
+	url, err := c.GetAlphaGrpcEndpoint(0)
+	require.NoError(t, err)
+	dc, err := newClient(fmt.Sprintf("dgraph://%s", url))
+	require.NoError(t, err)
+	requireExtSnapshotDenied(t, context.Background(), dc)
+
+	resp, err := gc.Query(`{ q(func: has(name)) { name } }`)
+	require.NoError(t, err)
+	require.Contains(t, string(resp.Json), "canary")
+}
+
+// TestExtSnapshotDeniedForTenantGuardian covers ACL on: a guardian of a non-root namespace
+// has no authority over the cluster's stores.
+func TestExtSnapshotDeniedForTenantGuardian(t *testing.T) {
+	conf := dgraphtest.NewClusterConfig().WithNumAlphas(1).WithNumZeros(1).WithReplicas(1).
+		WithACL(time.Hour)
+	c, err := dgraphtest.NewLocalCluster(conf)
+	require.NoError(t, err)
+	defer func() { c.Cleanup(t.Failed()) }()
+	require.NoError(t, c.Start())
+
+	hc, err := c.HTTPClient()
+	require.NoError(t, err)
+	require.NoError(t, hc.LoginIntoNamespace(dgraphapi.DefaultUser, dgraphapi.DefaultPassword, x.RootNamespace))
+	ns, err := hc.AddNamespace()
+	require.NoError(t, err)
+	require.NoError(t, hc.LoginIntoNamespace(dgraphapi.DefaultUser, dgraphapi.DefaultPassword, ns))
+
+	url, err := c.GetAlphaGrpcEndpoint(0)
+	require.NoError(t, err)
+	dc, err := newClient(fmt.Sprintf("dgraph://%s", url))
+	require.NoError(t, err)
+	ctx := metadata.AppendToOutgoingContext(context.Background(), "accessJwt", hc.AccessJwt)
+	requireExtSnapshotDenied(t, ctx, dc)
 }

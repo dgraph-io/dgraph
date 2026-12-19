@@ -2128,15 +2128,12 @@ func (s *Server) UpdateExtSnapshotStreamingState(ctx context.Context,
 		return nil, errors.New("UpdateExtSnapshotStreamingStateRequest must not be nil")
 	}
 
-	// External-snapshot import is a destructive admin operation: it arms import mode and
-	// (via StreamExtSnapshot) replaces a group store. Gate it on both authorization paths so
-	// it is protected under ACL and under an --security auth-token. Each gate fails open when
-	// its feature is unconfigured, so the arming requirement on the stream path backstops the
-	// bare-OSS case.
-	if err := AuthorizeCapability(ctx, CapTenantAdmin); err != nil {
+	// External-snapshot import replaces every group's store, so it needs authority over the
+	// whole cluster, not over one tenant.
+	if err := hasPoormansAuth(ctx); err != nil {
 		return nil, err
 	}
-	if err := hasPoormansAuth(ctx); err != nil {
+	if err := AuthorizeCapability(ctx, CapClusterAdmin); err != nil {
 		return nil, err
 	}
 
@@ -2156,16 +2153,15 @@ func (s *Server) UpdateExtSnapshotStreamingState(ctx context.Context,
 }
 
 func (s *Server) StreamExtSnapshot(stream api.Dgraph_StreamExtSnapshotServer) error {
-	defer x.ExtSnapshotStreamingState(false)
-
 	// Authorize at stream start, before any data is consumed. Stream auth metadata rides on the
 	// stream's context, so the same gates used for the unary entry point apply here.
-	if err := AuthorizeCapability(stream.Context(), CapTenantAdmin); err != nil {
-		return err
-	}
 	if err := hasPoormansAuth(stream.Context()); err != nil {
 		return err
 	}
+	if err := AuthorizeCapability(stream.Context(), CapClusterAdmin); err != nil {
+		return err
+	}
+	defer x.ExtSnapshotStreamingState(false)
 
 	if err := worker.InStream(stream); err != nil {
 		glog.Errorf("[import] failed to stream external snapshot: %v", err)
