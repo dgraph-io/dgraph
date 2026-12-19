@@ -55,7 +55,11 @@ func startServers(m cmux.CMux, tlsConf *tls.Config, h http.Handler) {
 		// monitoring tools which operate without authentication.
 		return strings.HasPrefix(path, "/health")
 	})
-	go startListen(httpRule, h)
+	plain := h
+	if tlsConf != nil {
+		plain = healthOnly(h)
+	}
+	go startListen(httpRule, plain)
 
 	// if tls is enabled, make tls encryption based connections as default
 	if tlsConf != nil {
@@ -64,6 +68,22 @@ func startServers(m cmux.CMux, tlsConf *tls.Config, h http.Handler) {
 		// the message and send it in plain text to HTTP server
 		go startListen(tls.NewListener(httpsRule, tlsConf), h)
 	}
+}
+
+// healthOnly serves /health and answers any other path the way the TLS listener answers a
+// plaintext request.
+func healthOnly(h http.Handler) http.Handler {
+	if h == nil {
+		h = http.DefaultServeMux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "Client sent an HTTP request to an HTTPS server.", http.StatusBadRequest)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 func startListen(l net.Listener, h http.Handler) {
