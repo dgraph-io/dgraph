@@ -324,7 +324,7 @@ func run() {
 
 	tlsCfg, err := x.LoadServerTLSConfig(Zero.Conf)
 	x.Check(err)
-	go x.StartListenHttpAndHttps(httpListener, tlsCfg, st.zero.closer, nil)
+	go x.StartListenHttpAndHttps(httpListener, tlsCfg, st.zero.closer, x.SanitizedDefaultServeMux())
 
 	baseMux := http.NewServeMux()
 	http.Handle("/", audit.AuditRequestHttp(baseMux))
