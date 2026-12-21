@@ -283,7 +283,18 @@ func Convert(from Val, toID TypeID) (Val, error) {
 				}
 				*res = b
 			case IntID:
-				*res, _ = t.Int64()
+				// big.Float.Int64 saturates out-of-range values to math.MaxInt64 or
+				// math.MinInt64, so check the truncated value fits in an int64 first.
+				// A binary exponent above 64 means |t| >= 2^64; reject it before Int,
+				// which would otherwise build the whole (possibly huge) integer.
+				if t.IsInf() || t.MantExp(nil) > 64 {
+					return to, errors.Errorf("BigFloat out of int64 range")
+				}
+				i, _ := t.Int(nil)
+				if !i.IsInt64() {
+					return to, errors.Errorf("BigFloat out of int64 range")
+				}
+				*res = i.Int64()
 			case BoolID:
 				*res = t.Cmp(new(big.Float).SetFloat64(0)) != 0
 			case StringID, DefaultID:
