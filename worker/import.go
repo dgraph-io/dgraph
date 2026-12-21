@@ -339,8 +339,8 @@ func ProposeDrain(ctx context.Context, drainMode *api.UpdateExtSnapshotStreaming
 // a stream with the leader.
 func InStream(stream api.Dgraph_StreamExtSnapshotServer) error {
 	// Reject the stream unless an authorized UpdateExtSnapshotStreamingState(Start) has armed
-	// import mode. This is the control that holds even when no auth is configured (both auth
-	// gates fail open in that case). The wait absorbs a follower's brief Raft apply lag; a stream
+	// import mode. Arming is authorized in edgraph, so this guards the order of the two calls,
+	// not who may make them. The wait absorbs a follower's brief Raft apply lag; a stream
 	// that was never armed waits out the bounded window and is then rejected before any
 	// destructive work runs.
 	if err := waitForExtSnapshotArmed(stream.Context()); err != nil {

@@ -156,6 +156,32 @@ func TestZeroHealth(t *testing.T) {
 	require.Equal(t, string(body), "OK")
 }
 
+// TestZeroCmdlineEndpointsNotExposed mirrors Alpha's TestCmdlineEndpointsNotExposed.
+func TestZeroCmdlineEndpointsNotExposed(t *testing.T) {
+	client := http.Client{Timeout: 3 * time.Second}
+	base := "http://" + testutil.ContainerAddr("zero1", 6080)
+
+	resp, err := client.Get(base + "/debug/pprof/cmdline")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	resp, err = client.Get(base + "/debug/vars")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var vars map[string]json.RawMessage
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&vars))
+	require.NotContains(t, vars, "cmdline")
+
+	for _, path := range []string{"/health", "/state", "/debug/pprof/heap"} {
+		resp, err := client.Get(base + path)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, path)
+	}
+}
+
 func TestZeroGracefulShutdown(t *testing.T) {
 	// This test verifies that Zero shuts down cleanly without hanging.
 	// It catches issues like closer miscount bugs where SignalAndWait() would block indefinitely.

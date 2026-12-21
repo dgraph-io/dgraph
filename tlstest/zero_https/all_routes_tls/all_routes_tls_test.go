@@ -68,6 +68,18 @@ func TestZeroWithAllRoutesTLSWithHTTPClient(t *testing.T) {
 	}
 }
 
+func TestZeroPlaintextServesOnlyHealth(t *testing.T) {
+	client := http.Client{Timeout: time.Second * 10}
+	defer client.CloseIdleConnections()
+	for _, path := range []string{"/healthz", "/state"} {
+		resp, err := client.Get("http://" + testutil.GetSockAddrZeroHttp() + path)
+		require.NoError(t, err)
+		body := readResponseBody(t, resp)
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+		require.Equal(t, "Client sent an HTTP request to an HTTPS server.\n", string(body), path)
+	}
+}
+
 var testCasesHttps = []testCase{
 	{
 		url:        "/health",
