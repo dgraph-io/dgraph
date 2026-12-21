@@ -278,6 +278,8 @@ they form a Raft group and provide synchronous replication.
 			" 'v20': returns values with repeated key for fields with same alias (same as v20.11)."+
 			" For more details, see https://github.com/dgraph-io/dgraph/pull/7639").
 		Flag("enable-detailed-metrics", "Enable metrics about disk reads and cache per predicate").
+		Flag("enable-filtered-edge-pagination", "Read unordered UID edges in pages for small positive "+
+			"first limits with a simple eq filter. Sparse matches can require extra round trips.").
 		Flag("log-slow-query-threshold", "Queries that take longer than this threshold will be logged "+
 			"with structured fields including trace ID for correlation with distributed traces. "+
 			"Disabled by default (0). Note: enabling this logs query text which may contain "+
@@ -807,6 +809,7 @@ func run() {
 	featureFlagsConf := z.NewSuperFlag(Alpha.Conf.GetString("feature-flags")).MergeAndCheckDefault(
 		worker.FeatureFlagsDefaults)
 	x.Config.NormalizeCompatibilityMode = featureFlagsConf.GetString("normalize-compatibility-mode")
+	x.Config.EnableFilteredEdgePagination = featureFlagsConf.GetBool("enable-filtered-edge-pagination")
 	enableDetailedMetrics := featureFlagsConf.GetBool("enable-detailed-metrics")
 	x.WorkerConfig.SlowQueryLogThreshold = featureFlagsConf.GetDuration("log-slow-query-threshold")
 
