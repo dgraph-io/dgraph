@@ -697,6 +697,10 @@ func TestConvertBigFloatToInt(t *testing.T) {
 		{in: "-1e30", failure: "BigFloat out of int64 range"},
 		{in: "+Inf", failure: "BigFloat out of int64 range"},
 		{in: "-Inf", failure: "BigFloat out of int64 range"},
+		// Huge binary exponents must be rejected without building the integer.
+		{in: "0x1p2147483646", failure: "BigFloat out of int64 range"},
+		{in: "-0x1p2147483646", failure: "BigFloat out of int64 range"},
+		{in: "18446744073709551615", failure: "BigFloat out of int64 range"},
 	}
 
 	for _, tc := range tests {
