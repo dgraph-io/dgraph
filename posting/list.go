@@ -1675,19 +1675,20 @@ func (l *List) encode(out *rollupOutput, readTs uint64, split bool) error {
 		}
 		return nil
 	})
-	// Finish  writing the last part of the list (or the whole list if not a multi-part list).
 	if err != nil {
+		// Completed packs belong to out. The active encoder still owns its allocator.
+		enc.Alloc.Release()
 		return errors.Wrapf(err, "cannot iterate through the list")
 	}
+
+	// Transfer the final pack to out before validation so it is freed on error too.
 	plist.Pack = enc.Done()
-	if plist.Pack != nil {
-		if plist.Pack.BlockSize != uint32(blockSize) {
-			return errors.Errorf("actual block size %d is different from expected value %d",
-				plist.Pack.BlockSize, blockSize)
-		}
-	}
 	if split && len(l.plist.Splits) > 0 {
 		out.parts[startUid] = plist
+	}
+	if plist.Pack != nil && plist.Pack.BlockSize != uint32(blockSize) {
+		return errors.Errorf("actual block size %d is different from expected value %d",
+			plist.Pack.BlockSize, blockSize)
 	}
 	return nil
 }
@@ -1715,6 +1716,7 @@ func (l *List) rollup(readTs uint64, split bool) (*rollupOutput, error) {
 		// In case there were splits, this would read all the splits from
 		// Badger.
 		if err := l.encode(out, readTs, split); err != nil {
+			out.free()
 			return nil, errors.Wrapf(err, "while encoding")
 		}
 	} else {

@@ -1320,6 +1320,24 @@ func TestListIterateMissingPart(t *testing.T) {
 	}
 }
 
+func TestRollupMissingLastPart(t *testing.T) {
+	f := newSplitCleanupFixture(t, "index")
+	f.seed(t)
+
+	// Reading the missing third part fails with one pack already completed
+	// and a second encoder still active. Backup uses a single encoder.
+	l := NewList(f.key, &pb.PostingList{Splits: []uint64{1, 100, 200}}, 10)
+	kvs, err := l.Rollup(nil, 10)
+	require.ErrorIs(t, err, badger.ErrKeyNotFound)
+	require.Nil(t, kvs)
+
+	buf := z.NewBuffer(1024, t.Name())
+	defer func() { require.NoError(t, buf.Release()) }()
+	kv, err := l.ToBackupPostingList(&pb.BackupPostingList{}, nil, buf)
+	require.ErrorIs(t, err, badger.ErrKeyNotFound)
+	require.Nil(t, kv)
+}
+
 func TestListIterateCallbackError(t *testing.T) {
 	f := newSplitCleanupFixture(t, "index")
 	f.seed(t)
