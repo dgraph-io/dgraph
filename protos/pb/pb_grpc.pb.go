@@ -304,6 +304,7 @@ const (
 	Zero_CommitOrAbort_FullMethodName    = "/pb.Zero/CommitOrAbort"
 	Zero_TryAbort_FullMethodName         = "/pb.Zero/TryAbort"
 	Zero_DeleteNamespace_FullMethodName  = "/pb.Zero/DeleteNamespace"
+	Zero_DropTablet_FullMethodName       = "/pb.Zero/DropTablet"
 	Zero_RemoveNode_FullMethodName       = "/pb.Zero/RemoveNode"
 	Zero_MoveTablet_FullMethodName       = "/pb.Zero/MoveTablet"
 )
@@ -324,6 +325,7 @@ type ZeroClient interface {
 	CommitOrAbort(ctx context.Context, in *api.TxnContext, opts ...grpc.CallOption) (*api.TxnContext, error)
 	TryAbort(ctx context.Context, in *TxnTimestamps, opts ...grpc.CallOption) (*OracleDelta, error)
 	DeleteNamespace(ctx context.Context, in *DeleteNsRequest, opts ...grpc.CallOption) (*Status, error)
+	DropTablet(ctx context.Context, in *TabletDrop, opts ...grpc.CallOption) (*Status, error)
 	RemoveNode(ctx context.Context, in *RemoveNodeRequest, opts ...grpc.CallOption) (*Status, error)
 	MoveTablet(ctx context.Context, in *MoveTabletRequest, opts ...grpc.CallOption) (*Status, error)
 }
@@ -481,6 +483,15 @@ func (c *zeroClient) DeleteNamespace(ctx context.Context, in *DeleteNsRequest, o
 	return out, nil
 }
 
+func (c *zeroClient) DropTablet(ctx context.Context, in *TabletDrop, opts ...grpc.CallOption) (*Status, error) {
+	out := new(Status)
+	err := c.cc.Invoke(ctx, Zero_DropTablet_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *zeroClient) RemoveNode(ctx context.Context, in *RemoveNodeRequest, opts ...grpc.CallOption) (*Status, error) {
 	out := new(Status)
 	err := c.cc.Invoke(ctx, Zero_RemoveNode_FullMethodName, in, out, opts...)
@@ -515,6 +526,7 @@ type ZeroServer interface {
 	CommitOrAbort(context.Context, *api.TxnContext) (*api.TxnContext, error)
 	TryAbort(context.Context, *TxnTimestamps) (*OracleDelta, error)
 	DeleteNamespace(context.Context, *DeleteNsRequest) (*Status, error)
+	DropTablet(context.Context, *TabletDrop) (*Status, error)
 	RemoveNode(context.Context, *RemoveNodeRequest) (*Status, error)
 	MoveTablet(context.Context, *MoveTabletRequest) (*Status, error)
 	mustEmbedUnimplementedZeroServer()
@@ -556,6 +568,9 @@ func (UnimplementedZeroServer) TryAbort(context.Context, *TxnTimestamps) (*Oracl
 }
 func (UnimplementedZeroServer) DeleteNamespace(context.Context, *DeleteNsRequest) (*Status, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteNamespace not implemented")
+}
+func (UnimplementedZeroServer) DropTablet(context.Context, *TabletDrop) (*Status, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DropTablet not implemented")
 }
 func (UnimplementedZeroServer) RemoveNode(context.Context, *RemoveNodeRequest) (*Status, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RemoveNode not implemented")
@@ -780,6 +795,24 @@ func _Zero_DeleteNamespace_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Zero_DropTablet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TabletDrop)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ZeroServer).DropTablet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Zero_DropTablet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ZeroServer).DropTablet(ctx, req.(*TabletDrop))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Zero_RemoveNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RemoveNodeRequest)
 	if err := dec(in); err != nil {
@@ -858,6 +891,10 @@ var Zero_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteNamespace",
 			Handler:    _Zero_DeleteNamespace_Handler,
+		},
+		{
+			MethodName: "DropTablet",
+			Handler:    _Zero_DropTablet_Handler,
 		},
 		{
 			MethodName: "RemoveNode",

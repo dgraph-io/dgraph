@@ -145,8 +145,43 @@ func (n *node) proposeAndWait(ctx context.Context, proposal *pb.Proposal) (perr 
 	// timeout.
 	var noTimeout bool
 
+	// A single membership snapshot determines the routing version for the
+	// entire proposal. Do not tag an old cached tablet with a newer version.
+	// In particular, a late ShouldServe response may have populated the
+	// secondary tablet cache after the snapshot was updated.
+	var membership *pb.MembershipState
+	if proposal.Mutations != nil && proposal.Mutations.TabletDropFence == 0 {
+		g := groups()
+		g.RLock()
+		membership = g.state
+		g.RUnlock()
+		pending := membership.GetTabletDrop()
+		if membership.GetCounter() < n.tabletDropFence.Load() ||
+			(pending != nil && pending.Fence <= n.tabletDropSealed.Load()) {
+			if err := UpdateMembershipState(ctx); err != nil {
+				return err
+			}
+			g.RLock()
+			membership = g.state
+			g.RUnlock()
+		}
+		proposal.RoutingVersion = membership.GetCounter()
+		if membership.GetTabletDrop().GetAll() {
+			return errors.New("tablet drop is in progress")
+		}
+	}
+
 	checkTablet := func(pred string) error {
-		tablet, err := groups().Tablet(pred)
+		if matchesTabletDrop(membership.GetTabletDrop(), pred) {
+			return errors.New("tablet drop is in progress")
+		}
+		tablet := membership.GetGroups()[groups().groupId()].GetTablets()[pred]
+		var err error
+		if tablet == nil {
+			// A new tablet may not yet be present in the membership snapshot.
+			// Ask Zero directly rather than trusting a stale secondary cache.
+			tablet, err = groups().sendTablet(&pb.Tablet{GroupId: groups().groupId(), Predicate: pred})
+		}
 		switch {
 		case err != nil:
 			return err
@@ -163,7 +198,7 @@ func (n *node) proposeAndWait(ctx context.Context, proposal *pb.Proposal) (perr 
 	// In very rare cases invalid entries might pass through raft, which would
 	// be persisted, we do best effort schema check while writing
 	ctx = schema.GetWriteContext(ctx)
-	if proposal.Mutations != nil {
+	if proposal.Mutations != nil && proposal.Mutations.TabletDropFence == 0 {
 		for _, edge := range proposal.Mutations.Edges {
 			if err := checkTablet(edge.Attr); err != nil {
 				return err

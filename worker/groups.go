@@ -175,6 +175,25 @@ func (g *groupi) informZeroAboutTablets() {
 	ticker := time.Tick(time.Second)
 
 	for range ticker {
+		// If a drop has taken place, a restarting follower must replay its
+		// group's drop entries before reporting local schema to Zero. A
+		// stale schema must not allocate a tablet that was already removed.
+		g.RLock()
+		fence := g.state.GetLastTabletDrop()
+		if pending := g.state.GetTabletDrop(); pending != nil {
+			fence = max(fence, pending.Fence)
+		}
+		g.RUnlock()
+		if fence != 0 {
+			// Alpha does not run the Zero read-index loop. A committed
+			// marker is a barrier behind all earlier group Raft entries.
+			ctx, cancel := context.WithTimeout(g.Ctx(), 5*time.Second)
+			err := g.Node.proposeAndWait(ctx, &pb.Proposal{TabletDropFence: fence})
+			cancel()
+			if err != nil {
+				continue
+			}
+		}
 		preds := schema.State().Predicates()
 		if _, err := g.Inform(preds); err != nil {
 			glog.Errorf("Error while getting tablet for preds %v", err)
@@ -739,7 +758,7 @@ func (g *groupi) connToZeroLeader() *conn.Pool {
 	}
 }
 
-func (g *groupi) doSendMembership(tablets map[string]*pb.Tablet) error {
+func (g *groupi) doSendMembership(tablets map[string]*pb.Tablet, routingVersion uint64) error {
 	leader := g.Node.AmLeader()
 	member := &pb.Member{
 		Id:         g.Node.Id,
@@ -755,6 +774,7 @@ func (g *groupi) doSendMembership(tablets map[string]*pb.Tablet) error {
 	if leader {
 		// Do not send tablet information, if I'm not the leader.
 		group.Tablets = tablets
+		group.RoutingVersion = routingVersion
 		if snap, err := g.Node.Snapshot(); err == nil {
 			group.SnapshotTs = snap.ReadTs
 		}
@@ -814,7 +834,7 @@ func (g *groupi) sendMembershipUpdates() {
 			// We don't need to send tablet information everytime. So, let's only send it when we
 			// calculate it.
 			consumeTriggers()
-			if err := g.doSendMembership(nil); err != nil {
+			if err := g.doSendMembership(nil, 0); err != nil {
 				glog.Errorf("While sending membership update: %v", err)
 			} else {
 				lastSent = time.Now()

@@ -218,12 +218,9 @@ func runSchemaMutation(ctx context.Context, updates []*pb.SchemaUpdate, startTs 
 
 	var closer *z.Closer
 	for _, su := range updates {
-		if tablet, err := groups().Tablet(su.Predicate); err != nil {
-			return err
-		} else if tablet.GetGroupId() != groups().groupId() {
-			return errors.Errorf("Tablet isn't being served by this group. Tablet: %+v", tablet)
-		}
-
+		// Routing was checked before the Raft proposal. Consulting today's
+		// membership here is unsafe on replay: an old schema proposal could
+		// otherwise register a tablet that a later log entry dropped.
 		if err := checkSchema(su); err != nil {
 			return err
 		}
@@ -715,6 +712,11 @@ func MutateOverNetwork(ctx context.Context, m *pb.Mutations) (*api.TxnContext, e
 	defer span.End()
 
 	tctx := &api.TxnContext{StartTs: m.StartTs}
+	if !hooks.IsEnabled() {
+		if req := tabletDropRequest(m); req != nil {
+			return tctx, dropTabletOverNetwork(ctx, req)
+		}
+	}
 	if err := verifyTypes(ctx, m); err != nil {
 		return tctx, err
 	}
@@ -928,6 +930,9 @@ func (w *grpcWorker) Mutate(ctx context.Context, m *pb.Mutations) (*api.TxnConte
 		return txnCtx, errors.Errorf("This server doesn't serve group id: %v", m.GroupId)
 	}
 
+	if m.TabletDropFence != 0 {
+		return txnCtx, w.applyTabletDrop(ctx, m)
+	}
 	return txnCtx, w.proposeAndWait(ctx, txnCtx, m)
 }
 

@@ -37,6 +37,7 @@ import (
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/raftwal"
 	"github.com/dgraph-io/dgraph/v25/schema"
+	"github.com/dgraph-io/dgraph/v25/tok/hnsw"
 	"github.com/dgraph-io/dgraph/v25/types"
 	"github.com/dgraph-io/dgraph/v25/x"
 	"github.com/dgraph-io/ristretto/v2/z"
@@ -60,8 +61,11 @@ type node struct {
 	gid     uint32
 	closer  *z.Closer
 
-	checkpointTs uint64 // Timestamp corresponding to checkpoint.
-	streaming    int32  // Used to avoid calculating snapshot
+	checkpointTs              uint64 // Timestamp corresponding to checkpoint.
+	tabletDropFence           atomic.Uint64
+	tabletDropSealed          atomic.Uint64
+	tabletDropRollupScheduled atomic.Bool
+	streaming                 int32 // Used to avoid calculating snapshot
 
 	// Used to track the ops going on in the system.
 	ops         map[op]operation
@@ -86,6 +90,8 @@ func (id op) String() string {
 		return "opBackup"
 	case opPredMove:
 		return "opPredMove"
+	case opTabletDrop:
+		return "opTabletDrop"
 	default:
 		return "opUnknown"
 	}
@@ -98,6 +104,7 @@ const (
 	opRestore
 	opBackup
 	opPredMove
+	opTabletDrop
 )
 
 // startTask is used for the tasks that do not require tracking of timestamp.
@@ -478,7 +485,28 @@ func (n *node) applyMutations(ctx context.Context, proposal *pb.Proposal) (rerr 
 				return err
 			}
 			span.AddEvent("Deleting predicate")
-			return posting.DeletePredicate(ctx, edge.Attr, proposal.StartTs)
+			if proposal.Mutations.TabletDropFence != 0 {
+				for _, pred := range []string{edge.Attr + hnsw.VecEntry, edge.Attr + hnsw.VecKeyword,
+					edge.Attr + hnsw.VecDead} {
+					if err := detectPendingTxns(pred); err != nil {
+						return err
+					}
+				}
+			}
+			if err := posting.DeletePredicate(ctx, edge.Attr, proposal.StartTs); err != nil {
+				return err
+			}
+			if proposal.Mutations.TabletDropFence != 0 {
+				// A vector sidecar may remain in a former owner even if the
+				// parent schema has already been removed.
+				for _, pred := range []string{edge.Attr + hnsw.VecEntry, edge.Attr + hnsw.VecKeyword,
+					edge.Attr + hnsw.VecDead} {
+					if err := posting.DeletePredicate(ctx, pred, proposal.StartTs); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		}
 		// Don't derive schema when doing deletion.
 		if edge.Op == pb.DirectedEdge_DEL {
@@ -630,7 +658,36 @@ func (n *node) applyCommitted(proposal *pb.Proposal, key uint64) error {
 		attribute.Int64("Group Id", int64(n.gid)),
 		attribute.Int64("proposal key", int64(key))))
 
+	// Barrier and seal entries are deterministic and replayable. Never use
+	// the local (asynchronous) membership cache to decide Raft application.
+	if proposal.TabletDropFence != 0 {
+		if proposal.TabletDropFence > n.tabletDropFence.Load() {
+			n.tabletDropFence.Store(proposal.TabletDropFence)
+		}
+		return nil
+	}
+	if proposal.TabletDropSeal != 0 {
+		if proposal.TabletDropSeal > n.tabletDropSealed.Load() {
+			n.tabletDropSealed.Store(proposal.TabletDropSeal)
+		}
+		return nil
+	}
 	if proposal.Mutations != nil {
+		if token := proposal.Mutations.TabletDropFence; token != 0 {
+			if token <= n.tabletDropSealed.Load() {
+				return nil // duplicate request, possibly after recreation
+			}
+			if token != n.tabletDropFence.Load() {
+				return errors.New("tablet drop fence does not match")
+			}
+			// Wait for background schema/index work that began before the
+			// barrier. It must not recreate a schema after it is dropped.
+			n.waitForTask(opIndexing)
+			finish := n.pauseRollupForTabletDrop()
+			defer finish()
+		} else if proposal.RoutingVersion < n.tabletDropFence.Load() {
+			return errors.New("tablet routing changed during drop; retry the mutation")
+		}
 		// syncmarks for this shouldn't be marked done until it's committed.
 		span.AddEvent("Applying mutations")
 		if err := n.applyMutations(ctx, proposal); err != nil {
@@ -643,6 +700,10 @@ func (n *node) applyCommitted(proposal *pb.Proposal, key uint64) error {
 		return nil
 	}
 
+	if (len(proposal.Kv) > 0 || proposal.CleanPredicate != "") &&
+		proposal.RoutingVersion < n.tabletDropFence.Load() {
+		return errors.New("tablet move is older than tablet drop fence")
+	}
 	switch {
 	case len(proposal.Kv) > 0:
 		return populateKeyValues(ctx, proposal.Kv)
@@ -1460,6 +1521,8 @@ func (n *node) Run() {
 					}
 					glog.Infof("---> SNAPSHOT: %+v. Group %d. DONE.\n", snap, n.gid)
 
+					n.tabletDropFence.Store(snap.TabletDropFence)
+					n.tabletDropSealed.Store(snap.TabletDropSealed)
 					// Set node to healthy state here.
 					x.UpdateHealthStatus(true)
 				} else {
@@ -1603,6 +1666,9 @@ func (n *node) calculateTabletSizes() {
 		// Only leader sends the tablet size updates to Zero. No one else does.
 		return
 	}
+	groups().RLock()
+	routingVersion := groups().state.GetCounter()
+	groups().RUnlock()
 	var total int64
 	tablets := make(map[string]*pb.Tablet)
 	updateSize := func(tinfo badger.TableInfo) {
@@ -1660,7 +1726,7 @@ func (n *node) calculateTabletSizes() {
 	// However, if the follower then becomes the leader, we'd be able to get rid of that
 	// key then. Alternatively, we could look into cancelling the Rollup if we see a
 	// predicate deletion.
-	if err := groups().doSendMembership(tablets); err != nil {
+	if err := groups().doSendMembership(tablets, routingVersion); err != nil {
 		glog.Warningf("While sending membership to Zero. Error: %v", err)
 	} else {
 		glog.V(2).Infof("Sent tablet size update to Zero. Total size: %s",
@@ -1883,10 +1949,21 @@ func (n *node) calculateSnapshot(startIdx, lastIdx, minPendingStart uint64) (*pb
 		return nil, nil
 	}
 
+	// Only the persisted snapshot needs the barrier state. The independent
+	// progress checkpoint reconstructs it from the WAL on restart.
+	var dropFence, dropSealed uint64
+	if startIdx == 0 {
+		dropFence, dropSealed, err = n.tabletDropAt(snapshotIdx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	result := &pb.Snapshot{
-		Context: n.RaftContext,
-		Index:   snapshotIdx,
-		ReadTs:  maxCommitTs,
+		Context:          n.RaftContext,
+		Index:            snapshotIdx,
+		ReadTs:           maxCommitTs,
+		TabletDropFence:  dropFence,
+		TabletDropSealed: dropSealed,
 	}
 	span.AddEvent("Got snapshot", trace.WithAttributes(
 		attribute.Stringer("snapshot", result)))
@@ -1962,6 +2039,15 @@ func (n *node) InitAndStartNode() {
 	}
 
 	if restart {
+		checkpoint, err := n.Store.Checkpoint()
+		x.Check(err)
+		if checkpoint > 0 {
+			checkpoint-- // only entries strictly below checkpoint are skipped
+		}
+		dropFence, dropSealed, err := n.tabletDropAt(checkpoint)
+		x.Check(err)
+		n.tabletDropFence.Store(dropFence)
+		n.tabletDropSealed.Store(dropSealed)
 		glog.Infof("Restarting node for group: %d\n", n.gid)
 		sp, err := n.Store.Snapshot()
 		x.Checkf(err, "Unable to get existing snapshot")

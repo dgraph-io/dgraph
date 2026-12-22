@@ -65,6 +65,12 @@ func batchAndProposeKeyValues(ctx context.Context, kvs chan *pb.KVS) error {
 	var pk x.ParsedKey
 
 	for kvPayload := range kvs {
+		// All chunks of one move carry the Zero membership version captured
+		// when the move began, including its initial cleanup proposal.
+		if len(pk.Attr) != 0 && proposal.RoutingVersion != kvPayload.RoutingVersion {
+			return errors.New("tablet move routing version changed")
+		}
+		proposal.RoutingVersion = kvPayload.RoutingVersion
 		buf := z.NewBufferSlice(kvPayload.GetData())
 		err := buf.SliceIterate(func(s []byte) error {
 			kv := &bpb.KV{}
@@ -83,7 +89,8 @@ func batchAndProposeKeyValues(ctx context.Context, kvs chan *pb.KVS) error {
 
 				// Delete on all nodes. Remove the schema at timestamp kv.Version-1 and set it at
 				// kv.Version. kv.Version will be the TxnTs of the predicate move.
-				p := &pb.Proposal{CleanPredicate: pk.Attr, StartTs: kv.Version - 1}
+				p := &pb.Proposal{CleanPredicate: pk.Attr, StartTs: kv.Version - 1,
+					RoutingVersion: kvPayload.RoutingVersion}
 				glog.Infof("Predicate being received: %v", pk.Attr)
 				if err := n.proposeAndWait(ctx, p); err != nil {
 					glog.Errorf("Error while cleaning predicate %v %v\n", pk.Attr, err)
@@ -97,7 +104,7 @@ func batchAndProposeKeyValues(ctx context.Context, kvs chan *pb.KVS) error {
 				if err := n.proposeAndWait(ctx, proposal); err != nil {
 					return err
 				}
-				proposal = &pb.Proposal{}
+				proposal = &pb.Proposal{RoutingVersion: kvPayload.RoutingVersion}
 				size = 0
 			}
 			return nil
@@ -147,10 +154,6 @@ func (w *grpcWorker) ReceivePredicate(stream pb.Worker_ReceivePredicateServer) e
 		kvBuf, err := stream.Recv()
 		if err == io.EOF {
 			payload.Data = []byte(fmt.Sprintf("%d", count))
-			if err := stream.SendAndClose(payload); err != nil {
-				glog.Errorf("Received %d keys. Error in loop: %v", count, err)
-				return err
-			}
 			break
 		}
 		if err != nil {
@@ -183,7 +186,10 @@ func (w *grpcWorker) ReceivePredicate(stream pb.Worker_ReceivePredicateServer) e
 	close(kvs)
 	err := <-che
 	glog.Infof("Proposed %d keys. Error: %v\n", count, err)
-	return err
+	if err != nil {
+		return err
+	}
+	return stream.SendAndClose(payload)
 }
 
 func (w *grpcWorker) MovePredicate(ctx context.Context,
@@ -221,6 +227,7 @@ func (w *grpcWorker) MovePredicate(ctx context.Context,
 			CleanPredicate:   in.Predicate,
 			ExpectedChecksum: in.ExpectedChecksum,
 			StartTs:          in.TxnTs,
+			RoutingVersion:   in.RoutingVersion,
 		}
 		return &emptyPayload, groups().Node.proposeAndWait(ctx, p)
 	}
@@ -308,7 +315,8 @@ func movePredicateHelper(ctx context.Context, in *pb.MovePredicatePayload) error
 		badger.KVToBuffer(kv, buf)
 
 		kvs := &pb.KVS{
-			Data: buf.Bytes(),
+			Data:           buf.Bytes(),
+			RoutingVersion: in.RoutingVersion,
 		}
 		if err := out.Send(kvs); err != nil {
 			return errors.Errorf("while sending: %v", err)
@@ -338,7 +346,8 @@ func movePredicateHelper(ctx context.Context, in *pb.MovePredicatePayload) error
 	}
 	stream.Send = func(buf *z.Buffer) error {
 		kvs := &pb.KVS{
-			Data: buf.Bytes(),
+			Data:           buf.Bytes(),
+			RoutingVersion: in.RoutingVersion,
 		}
 		return out.Send(kvs)
 	}
