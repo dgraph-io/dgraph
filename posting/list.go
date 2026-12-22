@@ -382,6 +382,13 @@ func (mm *MutableLayer) insertPosting(mpost *pb.Posting, hasCountIndex bool) {
 					mm.currentEntries.Postings[postIndex] = mpost
 					return
 				}
+				if post.Op == Ovr {
+					// The value was already committed (shouldAddCountEdge turned this transaction's SET
+					// into an OVR), so dropping the entry would leave nothing that deletes the committed
+					// value. Record the delete instead.
+					mm.currentEntries.Postings[postIndex] = mpost
+					return
+				}
 				res := mm.currentEntries.Postings[:postIndex]
 				if postIndex+1 <= len(mm.currentEntries.Postings) {
 					res = append(res,
@@ -390,6 +397,17 @@ func (mm *MutableLayer) insertPosting(mpost *pb.Posting, hasCountIndex bool) {
 				mm.currentUids = nil
 				mm.currentEntries.Postings = res
 				return
+			}
+			if hasCountIndex {
+				// Keep the length delta of the entry being replaced consistent with the committed list.
+				// A pending SET is a value this transaction added, so a repeated SET stays a SET.
+				// A pending DEL only exists for a committed value, so SET again restores it (OVR, no delta).
+				switch prev := mm.currentEntries.Postings[postIndex]; {
+				case mpost.Op == Ovr && prev.Op == Set:
+					mpost.Op = Set
+				case mpost.Op == Set && prev.Op == Del:
+					mpost.Op = Ovr
+				}
 			}
 			mm.currentEntries.Postings[postIndex] = mpost
 		} else {
