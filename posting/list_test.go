@@ -7,6 +7,7 @@ package posting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -1286,6 +1287,54 @@ func TestBinSplit(t *testing.T) {
 	ol.plist.Postings = postings[:0]
 	startUids, pls = binSplit(1, ol.plist)
 	verifyBinSplit(t, ol, startUids, pls)
+}
+
+func TestListIterateMissingPart(t *testing.T) {
+	f := newSplitCleanupFixture(t, "index")
+	f.seed(t)
+
+	// The stored parts start at 1 and 100. Simulate a parent that also
+	// references a missing part between them.
+	opt := ListOptions{ReadTs: 10, Intersect: &pb.List{Uids: []uint64{2, 100}}}
+	intact := f.read(t, 10, []uint64{2, 3, 100, 101})
+	got, err := intact.Uids(opt)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2, 100}, got.Uids)
+
+	l := NewList(f.key, &pb.PostingList{Splits: []uint64{1, 90, 100}}, 10)
+	for _, tc := range []struct {
+		name  string
+		after uint64
+	}{
+		{"advance after reading a prefix", 0},
+		{"validate an exhausted first part", 3},
+		{"seek in the missing part", 91},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := opt
+			opts.AfterUid = tc.after
+			result, err := l.Uids(opts)
+			require.ErrorIs(t, err, badger.ErrKeyNotFound)
+			require.Empty(t, result.GetUids())
+		})
+	}
+}
+
+func TestListIterateCallbackError(t *testing.T) {
+	f := newSplitCleanupFixture(t, "index")
+	f.seed(t)
+	l := f.read(t, 10, []uint64{2, 3, 100, 101})
+	want := errors.New("callback failed")
+	err := l.Iterate(10, 0, func(*pb.Posting) error { return want })
+	require.ErrorIs(t, err, want)
+
+	calls := 0
+	err = l.Iterate(10, 0, func(*pb.Posting) error {
+		calls++
+		return ErrStopIteration
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
 }
 
 // Verify that iteration works with an afterUid value greater than zero.
