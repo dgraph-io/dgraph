@@ -133,6 +133,7 @@ message Group {
   uint64 snapshot_ts = 3;           // Stores Snapshot transaction ts.
   uint64 checksum = 4;              // Stores a checksum.
   uint64 checkpoint_ts = 5;         // Stores checkpoint ts as seen by leader.
+  uint64 routing_version = 6;       // Membership version before calculating tablet sizes.
 }
 
 message ZeroProposal {
@@ -151,6 +152,9 @@ message ZeroProposal {
   // 12 has already been used.
   DeleteNsRequest delete_ns = 13;  // Used to delete namespace.
   repeated Tablet tablets = 14;
+  TabletDrop tablet_drop = 15;
+  uint64 routing_version = 16;
+  bool tablet_update_only = 17;
 }
 
 // MembershipState is used to pack together the current membership state of all
@@ -168,6 +172,8 @@ message MembershipState {
   string cid = 8;  // Used to uniquely identify the Dgraph cluster.
   reserved 9; // was used for License
   // 10 has already been used.
+  TabletDrop tablet_drop = 11;
+  uint64 last_tablet_drop = 12;
 }
 
 message ConnectionState {
@@ -238,6 +244,7 @@ message Mutations {
   string drop_value = 8;
 
   Metadata metadata = 9;
+  uint64 tablet_drop_fence = 10;
 }
 
 message Metadata {
@@ -267,6 +274,8 @@ message Snapshot {
   bool done = 4;
   // since_ts stores the ts of the last snapshot to support diff snap updates.
   uint64 since_ts = 5;
+  uint64 tablet_drop_fence = 6;
+  uint64 tablet_drop_sealed = 7;
 }
 
 message ZeroSnapshot {
@@ -322,6 +331,9 @@ message Proposal {
   // Skipping 15 as it is used for uint64 key in master and might be needed later here.
   uint64 start_ts = 16;
  api.UpdateExtSnapshotStreamingStateRequest ext_snapshot_state = 17;
+  uint64 routing_version = 18;
+  uint64 tablet_drop_fence = 19;
+  uint64 tablet_drop_seal = 20;
 }
 
 message CDCState {
@@ -338,6 +350,7 @@ message KVS {
   repeated string predicates = 3;
   // types is the list of types known by the leader at the time of the snapshot.
   repeated string types = 4;
+  uint64 routing_version = 6; // Predicate move only.
 }
 
 // Posting messages.
@@ -529,6 +542,7 @@ message MovePredicatePayload {
   uint32 dest_gid = 3;
   uint64 txn_ts = 4;
   uint64 expected_checksum = 5;
+  uint64 routing_version = 6;
 }
 
 message TxnStatus {
@@ -577,6 +591,7 @@ service Zero {
   rpc CommitOrAbort(api.TxnContext) returns (api.TxnContext) {}
   rpc TryAbort(TxnTimestamps) returns (OracleDelta) {}
   rpc DeleteNamespace(DeleteNsRequest) returns (Status) {}
+  rpc DropTablet(TabletDrop) returns (Status) {}
   rpc RemoveNode(RemoveNodeRequest) returns (Status) {}
   rpc MoveTablet(MoveTabletRequest) returns (Status) {}
 }
@@ -794,3 +809,13 @@ message TaskStatusResponse {
 }
 
 // vim: expandtab sw=2 ts=2
+
+// TabletDrop records a Zero-coordinated drop. Fence is the Zero Raft index
+// at which new routing to the retiring tablet(s) was blocked.
+message TabletDrop {
+  string predicate = 1;
+  bool all = 2;
+  uint64 fence = 3;
+  bool finish = 4;
+  uint64 start_ts = 5;
+}

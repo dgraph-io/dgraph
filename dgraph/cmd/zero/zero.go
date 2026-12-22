@@ -383,6 +383,9 @@ func (s *Server) createProposals(dst *pb.Group) ([]*pb.ZeroProposal, error) {
 	}
 
 	var tablets []*pb.Tablet
+	if dst.RoutingVersion < s.state.LastTabletDrop {
+		return res, nil
+	}
 	for key, dstTablet := range dst.Tablets {
 		group, has := s.state.Groups[dstTablet.GroupId]
 		if !has {
@@ -403,7 +406,7 @@ func (s *Server) createProposals(dst *pb.Group) ([]*pb.ZeroProposal, error) {
 	}
 
 	if len(tablets) > 0 {
-		res = append(res, &pb.ZeroProposal{Tablets: tablets})
+		res = append(res, &pb.ZeroProposal{Tablets: tablets, TabletUpdateOnly: true, RoutingVersion: dst.RoutingVersion})
 	}
 	return res, nil
 }
@@ -421,8 +424,19 @@ func (s *Server) Inform(ctx context.Context, req *pb.TabletRequest) (*pb.TabletR
 
 	tablets := make([]*pb.Tablet, 0)
 	unknownTablets := make([]*pb.Tablet, 0)
+	s.RLock()
+	routingVersion := s.state.Counter
+	s.RUnlock()
 	for _, t := range req.Tablets {
-		tab := s.ServingTablet(t.Predicate)
+		tab, _, dropping := s.tabletRoutingState(t.Predicate)
+		if dropping && !retainedTablet(t.Predicate) {
+			if tab != nil {
+				tablets = append(tablets, tab)
+			} else {
+				tablets = append(tablets, &pb.Tablet{})
+			}
+			continue
+		}
 		span.SetAttributes(attribute.String("tablet_predicate", t.Predicate))
 		switch {
 		case tab != nil && !t.Force:
@@ -441,7 +455,7 @@ func (s *Server) Inform(ctx context.Context, req *pb.TabletRequest) (*pb.TabletR
 	}
 
 	// Set the tablet to be served by this server's group.
-	var proposal pb.ZeroProposal
+	proposal := pb.ZeroProposal{RoutingVersion: routingVersion}
 	proposal.Tablets = make([]*pb.Tablet, 0)
 	for _, t := range unknownTablets {
 		if x.IsReservedPredicate(t.Predicate) {
@@ -463,7 +477,9 @@ func (s *Server) Inform(ctx context.Context, req *pb.TabletRequest) (*pb.TabletR
 
 	for _, t := range unknownTablets {
 		tab := s.ServingTablet(t.Predicate)
-		x.AssertTrue(tab != nil)
+		if tab == nil {
+			return nil, errors.New("tablet assignment changed")
+		}
 		span.AddEvent(fmt.Sprintf("Tablet served: %+v", tab))
 		tablets = append(tablets, tab)
 	}
@@ -694,7 +710,10 @@ func (s *Server) ShouldServe(
 	}
 
 	// Check who is serving this tablet.
-	tab := s.ServingTablet(tablet.Predicate)
+	tab, routingVersion, dropping := s.tabletRoutingState(tablet.Predicate)
+	if dropping && !retainedTablet(tablet.Predicate) {
+		return nil, errors.New("tablet drop is in progress")
+	}
 	span.SetAttributes(attribute.String("tablet_predicate", tablet.Predicate))
 	if tab != nil && !tablet.Force {
 		// Someone is serving this tablet. Could be the caller as well.
@@ -710,7 +729,7 @@ func (s *Server) ShouldServe(
 	}
 
 	// Set the tablet to be served by this server's group.
-	var proposal pb.ZeroProposal
+	proposal := pb.ZeroProposal{RoutingVersion: routingVersion}
 
 	if x.IsReservedPredicate(tablet.Predicate) {
 		// Force all the reserved predicates to be allocated to group 1.
@@ -727,7 +746,9 @@ func (s *Server) ShouldServe(
 		return tablet, err
 	}
 	tab = s.ServingTablet(tablet.Predicate)
-	x.AssertTrue(tab != nil)
+	if tab == nil {
+		return nil, errors.New("tablet assignment changed")
+	}
 	span.SetAttributes(attribute.String("tablet_predicate_served", tablet.Predicate))
 	return tab, nil
 }
@@ -805,6 +826,9 @@ func (s *Server) deletePredicates(ctx context.Context, group *pb.Group) error {
 	if err != nil {
 		return err
 	}
+	if group.RoutingVersion < state.LastTabletDrop || state.TabletDrop != nil {
+		return nil
+	}
 	sg, ok := state.Groups[gid]
 	if !ok {
 		return errors.Errorf("Unable to find group: %d", gid)
@@ -820,12 +844,27 @@ func (s *Server) deletePredicates(ctx context.Context, group *pb.Group) error {
 		if _, found := sg.Tablets[pred]; found {
 			continue
 		}
+		// An absent assignment may be the result of a completed drop. The
+		// owning group has already deleted it; sending another cleanup could
+		// delete data written after the predicate was recreated.
+		assigned := false
+		for _, g := range state.Groups {
+			if g.Tablets[pred] != nil {
+				assigned = true
+				break
+			}
+		}
+		if !assigned {
+			continue
+		}
 		glog.Infof("Tablet: %v does not belong to group: %d. Sending delete instruction.",
 			pred, gid)
 		in := &pb.MovePredicatePayload{
-			Predicate: pred,
-			SourceGid: gid,
-			DestGid:   0,
+			Predicate:        pred,
+			SourceGid:        gid,
+			DestGid:          0,
+			ExpectedChecksum: sg.Checksum,
+			RoutingVersion:   state.Counter,
 		}
 		if _, err := wc.MovePredicate(ctx, in); err != nil {
 			return err

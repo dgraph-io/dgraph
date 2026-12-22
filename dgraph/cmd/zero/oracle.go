@@ -555,7 +555,10 @@ func (s *Server) checkPreds(preds []string) (string, error) {
 			return abortReasonPredicateMove, errors.Errorf(abortDetailPredicateBlockedFmt,
 				displayPred(pred))
 		}
-		tablet := s.ServingTablet(pred)
+		tablet, _, dropping := s.tabletRoutingState(pred)
+		if dropping {
+			return abortReasonUncategorized, errors.Errorf("Tablet drop in progress for predicate %s", displayPred(pred))
+		}
 		if tablet == nil {
 			return abortReasonUncategorized, errors.Errorf(abortDetailTabletNilFmt, displayPred(pred))
 		}

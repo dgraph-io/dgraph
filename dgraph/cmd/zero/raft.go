@@ -220,6 +220,9 @@ func (n *node) handleMemberProposal(member *pb.Member) error {
 	}
 	group := state.Groups[member.GroupId]
 	if group == nil {
+		if state.GetTabletDrop().GetAll() {
+			return errors.New("cannot add a group during drop_all")
+		}
 		group = newGroup()
 		state.Groups[member.GroupId] = group
 	}
@@ -312,6 +315,10 @@ func (n *node) handleBulkTabletProposal(tablets []*pb.Tablet) error {
 // It is the calling functions responsibility to manage the concurrency.
 func (n *node) handleTablet(tablet *pb.Tablet) error {
 	state := n.server.state
+	if dropMatches(state.TabletDrop, tablet.Predicate) &&
+		!(state.TabletDrop.All && retainedTablet(tablet.Predicate) && !tablet.Force && !tablet.Remove) {
+		return errors.New("tablet drop is in progress")
+	}
 	if tablet.GroupId == 0 {
 		return errors.Errorf("Tablet group id is zero: %+v", tablet)
 	}
@@ -436,6 +443,31 @@ func (n *node) applyProposal(e raftpb.Entry) (uint64, error) {
 			span.AddEvent(fmt.Sprintf("While applying membership proposal: %+v", err))
 			glog.Errorf("While applying membership proposal: %+v", err)
 			return key, err
+		}
+	}
+	if p.TabletDrop != nil {
+		if err := n.applyTabletDrop(p.TabletDrop); err != nil {
+			return key, err
+		}
+	}
+	// A registration proposed before a completed drop must not recreate its
+	// tablet. Size reports may update an existing assignment only.
+	if p.Tablet != nil || len(p.Tablets) > 0 {
+		if !p.TabletUpdateOnly && p.RoutingVersion < state.LastTabletDrop {
+			return key, errors.New("tablet routing changed during drop")
+		}
+		if p.TabletUpdateOnly && p.RoutingVersion < state.LastTabletDrop {
+			p.Tablets = nil
+		}
+		if p.TabletUpdateOnly {
+			var current []*pb.Tablet
+			for _, t := range p.Tablets {
+				if existing := n.server.servingTablet(t.Predicate); existing != nil &&
+					existing.GroupId == t.GroupId && !dropMatches(state.TabletDrop, t.Predicate) {
+					current = append(current, t)
+				}
+			}
+			p.Tablets = current
 		}
 	}
 	if p.Tablet != nil {

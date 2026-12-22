@@ -149,6 +149,14 @@ func (s *Server) movePredicate(predicate string, srcGroup, dstGroup uint32) (err
 		<-s.moveOngoing
 	}()
 
+	s.RLock()
+	pendingDrop := s.state.TabletDrop != nil
+	routingVersion := s.state.Counter
+	s.RUnlock()
+	if pendingDrop {
+		return errors.New("tablet drop is in progress")
+	}
+
 	// Ensure that reserved predicates cannot be moved.
 	if x.IsReservedPredicate(predicate) {
 		return errors.Errorf("Unable to move reserved predicate %s", predicate)
@@ -204,10 +212,11 @@ func (s *Server) movePredicate(predicate string, srcGroup, dstGroup uint32) (err
 	}
 	wc := pb.NewWorkerClient(pl.Get())
 	in := &pb.MovePredicatePayload{
-		Predicate: predicate,
-		SourceGid: srcGroup,
-		DestGid:   dstGroup,
-		TxnTs:     ids.StartId,
+		Predicate:      predicate,
+		SourceGid:      srcGroup,
+		DestGid:        dstGroup,
+		TxnTs:          ids.StartId,
+		RoutingVersion: routingVersion,
 	}
 	span.AddEvent(fmt.Sprintf("Move Predicate payload: %+v", in))
 	glog.Infof("Starting move: %+v", in)
@@ -215,7 +224,7 @@ func (s *Server) movePredicate(predicate string, srcGroup, dstGroup uint32) (err
 		return errors.Wrapf(err, "while calling MovePredicate")
 	}
 
-	p := &pb.ZeroProposal{}
+	p := &pb.ZeroProposal{RoutingVersion: routingVersion}
 	p.Tablet = &pb.Tablet{
 		GroupId:           dstGroup,
 		Predicate:         predicate,
