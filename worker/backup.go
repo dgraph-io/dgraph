@@ -508,11 +508,8 @@ type LoadResult struct {
 	Err error
 }
 
-// WriteBackup uses the request values to create a stream writer then hand off the data
-// retrieval to stream.Orchestrate. The writer will create all the fd's needed to
-// collect the data and later move to the target.
-// Returns errors on failure, nil on success.
-func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse, error) {
+// WriteBackup streams the group's data, schema and types to the backup destination.
+func (pr *BackupProcessor) WriteBackup(ctx context.Context) (response *pb.BackupResponse, rerr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -530,6 +527,23 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 	}
 	glog.V(3).Infof("Backup manifest version: %d", pr.Request.SinceTs)
 
+	// Flush compression before closing the file or waiting for the S3 upload.
+	// Close both writers on every exit, preserving the first failure.
+	closeWriter := func(name string, w io.Closer) {
+		if err := w.Close(); err != nil && rerr == nil {
+			rerr = errors.Wrapf(err, "while closing backup %s", name)
+		}
+	}
+	defer func() {
+		closeWriter("file", w)
+		if rerr == nil {
+			rerr = ctx.Err()
+		}
+		if rerr == nil {
+			glog.Infof("Backup complete: group %d at %d", pr.Request.GroupId, pr.Request.ReadTs)
+		}
+	}()
+
 	eWriter, err := enc.GetWriter(x.WorkerConfig.EncryptionKey, w)
 	if err != nil {
 		return nil, err
@@ -545,6 +559,7 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 	// With snappy: 7m11s 9.5GB output.
 	// With snappy + S3: 7m54s 9.5GB output.
 	cWriter := s2.NewWriter(eWriter)
+	defer closeWriter("compressor", cWriter)
 
 	stream := pr.DB.NewStreamAt(pr.Request.ReadTs)
 	stream.LogPrefix = "Dgraph.Backup"
@@ -555,7 +570,8 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 	stream.SinceTs = pr.Request.SinceTs
 	stream.Prefix = []byte{x.ByteData}
 
-	var response pb.BackupResponse
+	response = &pb.BackupResponse{}
+	var dropsMu sync.Mutex
 	stream.KeyToList = func(key []byte, itr *badger.Iterator) (*bpb.KVList, error) {
 		tl := pr.threads[itr.ThreadId]
 		tl.alloc = itr.Alloc
@@ -572,9 +588,10 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 		if err != nil {
 			return nil, err
 		}
-		// we don't want to append a nil value to the slice, so need to check.
 		if dropOp != nil {
+			dropsMu.Lock()
 			response.DropOperations = append(response.DropOperations, dropOp)
+			dropsMu.Unlock()
 		}
 		return kvList, nil
 	}
@@ -619,10 +636,10 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 		return writeKVList(list, cWriter)
 	}
 
-	// This is where the execution happens.
-	if err := stream.Orchestrate(ctx); err != nil {
+	// A failed list conversion must not produce a successful, incomplete backup.
+	if err := x.OrchestrateStrict(ctx, stream); err != nil {
 		glog.Errorf("While taking backup: %v", err)
-		return &response, err
+		return response, err
 	}
 
 	// This is used to backup the schema and types.
@@ -682,7 +699,7 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 	for _, prefix := range []byte{x.ByteSchema, x.ByteType} {
 		if err := writePrefix(prefix); err != nil {
 			glog.Errorf("While writing prefix %d to backup: %v", prefix, err)
-			return &response, err
+			return response, err
 		}
 	}
 
@@ -692,17 +709,7 @@ func (pr *BackupProcessor) WriteBackup(ctx context.Context) (*pb.BackupResponse,
 	}
 
 	glog.V(2).Infof("Backup group %d version: %d", pr.Request.GroupId, pr.Request.ReadTs)
-	if err = cWriter.Close(); err != nil {
-		glog.Errorf("While closing gzipped writer: %v", err)
-		return &response, err
-	}
-
-	if err = w.Close(); err != nil {
-		glog.Errorf("While closing handler: %v", err)
-		return &response, err
-	}
-	glog.Infof("Backup complete: group %d at %d", pr.Request.GroupId, pr.Request.ReadTs)
-	return &response, nil
+	return response, ctx.Err()
 }
 
 // CompleteBackup will finalize a backup by writing the manifest at the backup destination.

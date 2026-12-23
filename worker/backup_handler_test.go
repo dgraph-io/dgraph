@@ -6,9 +6,12 @@
 package worker
 
 import (
+	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -89,4 +92,27 @@ func TestS3HandlerGetObjectPathContainment(t *testing.T) {
 	// A legitimate relative object path must be untouched.
 	good := filepath.Join("dgraph.1", backupName(42, 1))
 	require.Equal(t, filepath.Join("dgraph/backups", good), h.getObjectPath(good))
+}
+
+func TestS3WriterCloseWaitsForUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		sw := &s3Writer{preader: reader, pwriter: writer, cerr: make(chan error, 1)}
+		closed := make(chan error, 1)
+		go func() { closed <- sw.Close() }()
+
+		// Simulate PutObject failing after it received EOF. The upload
+		// goroutine still needs the writer to close both ends of the pipe.
+		synctest.Wait()
+		_, err := reader.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+		held := sw.pwriter
+		require.NoError(t, writer.Close())
+		require.NoError(t, reader.Close())
+		uploadErr := errors.New("upload failed")
+		sw.cerr <- uploadErr
+		require.ErrorIs(t, <-closed, uploadErr)
+		require.Same(t, writer, held)
+		require.NoError(t, sw.Close())
+	})
 }

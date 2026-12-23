@@ -197,10 +197,11 @@ type fileSyncer struct {
 
 func (fs *fileSyncer) Write(p []byte) (n int, err error) { return fs.fp.Write(p) }
 func (fs *fileSyncer) Close() error {
-	if err := fs.fp.Sync(); err != nil {
-		return errors.Wrapf(err, "while syncing file: %s", fs.fp.Name())
-	}
+	syncErr := fs.fp.Sync()
 	err := fs.fp.Close()
+	if syncErr != nil {
+		return errors.Wrapf(syncErr, "while syncing file: %s", fs.fp.Name())
+	}
 	return errors.Wrapf(err, "while closing file: %s", fs.fp.Name())
 }
 
@@ -352,9 +353,11 @@ func (sw *s3Writer) Close() error {
 	if err := sw.pwriter.CloseWithError(nil); err != nil && err != io.EOF {
 		glog.Errorf("Unexpected error when closing pipe: %v", err)
 	}
-	sw.pwriter = nil
 	glog.V(2).Infof("Backup waiting for upload to complete.")
-	return <-sw.cerr
+	// The upload goroutine can still close the pipe on failure.
+	err := <-sw.cerr
+	sw.pwriter = nil
+	return err
 }
 
 // upload will block until it's done or an error occurs.
