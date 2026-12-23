@@ -113,7 +113,7 @@ func (asuite *AclTestSuite) TestCurlAuthorization() {
 
 	require.NoError(t, err, fmt.Sprintf("login through refresh httpToken failed: %v", err))
 	// verify that with an ACL rule defined, all the operations except query should
-	// does not have the required permissions be denied when the acsess JWT
+	// does not have the required permissions be denied when the access JWT
 	testutil.VerifyCurlCmd(t, queryArgs(hc.AccessJwt), &testutil.CurlFailureConfig{
 		ShouldFail: false,
 	})

@@ -108,7 +108,7 @@ type GroupByAttr struct {
 // FacetOrder stores ordering for single facet key.
 type FacetOrder struct {
 	Key  string
-	Desc bool // true if ordering should be decending by this facet.
+	Desc bool // true if ordering should be descending by this facet.
 }
 
 // pair denotes the key value pair that is part of the DQL query root in parenthesis.
@@ -1296,7 +1296,7 @@ loop:
 			it.Next()
 			item = it.Item()
 		}
-		// Insert the variable into the map. The variable might already be defiend
+		// Insert the variable into the map. The variable might already be defined
 		// in the variable list passed with the query.
 		if _, ok := vmap[varName]; ok {
 			vmap[varName] = varInfo{
@@ -1323,7 +1323,7 @@ loop:
 			}
 
 			// If value is empty replace, otherwise ignore the default value
-			// as the intialised value will override the default value.
+			// as the initialised value will override the default value.
 			if vmap[varName].Value == "" {
 				uq, err := unquoteIfQuoted(it.Val)
 				if err != nil {
