@@ -8,6 +8,7 @@ package posting
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -552,6 +553,37 @@ func TestNeedsTokIndexRebuild(t *testing.T) {
 	require.Equal(t, indexOp(indexDelete), rebuildInfo.op)
 	require.Equal(t, []string{"exact"}, rebuildInfo.tokenizersToDelete)
 	require.Equal(t, []string(nil), rebuildInfo.tokenizersToRebuild)
+}
+
+func TestRebuildCountIndexMissingSplit(t *testing.T) {
+	// A normal schema update rolls up the source first. Also exercise the
+	// direct count path when the read schema has no count index yet.
+	for _, rollup := range []bool{true, false} {
+		t.Run(fmt.Sprintf("rollup=%t", rollup), func(t *testing.T) {
+			f := newSplitCleanupFixture(t, "data")
+			f.seed(t)
+			// The parts at 1 and 100 exist. Reference a missing middle part.
+			root := MarshalPostingList(&pb.PostingList{Splits: []uint64{1, 90, 100}}, nil)
+			w := NewTxnWriter(f.db)
+			require.NoError(t, w.SetAt(f.key, root.Value, root.UserMeta[0], 11))
+			require.NoError(t, w.Flush())
+
+			rb := IndexRebuild{
+				Attr:          f.attr,
+				StartTs:       20,
+				OldSchema:     &pb.SchemaUpdate{Predicate: f.attr, ValueType: pb.Posting_UID, List: true},
+				CurrentSchema: &pb.SchemaUpdate{Predicate: f.attr, ValueType: pb.Posting_UID, List: true, Count: true},
+			}
+			ctx := schema.GetWriteContext(t.Context())
+			pred := rb.CurrentSchema
+			if !rollup {
+				pred = rb.OldSchema
+			}
+			schema.State().SetMutSchema(f.attr, pred)
+			t.Cleanup(func() { schema.State().DeleteMutSchema(f.attr) })
+			require.ErrorIs(t, rb.BuildIndexes(ctx), badger.ErrKeyNotFound)
+		})
+	}
 }
 
 func TestNeedsCountIndexRebuild(t *testing.T) {

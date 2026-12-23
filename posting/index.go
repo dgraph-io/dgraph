@@ -926,6 +926,7 @@ func (r *rebuilder) Run(ctx context.Context) error {
 	var counter uint64 = 1
 
 	tmpWriter := tmpDB.NewManagedWriteBatch()
+	defer tmpWriter.Cancel()
 	stream := pstore.NewStreamAt(r.startTs)
 	stream.LogPrefix = fmt.Sprintf("Rebuilding index for predicate %s (1/2):", r.attr)
 	stream.Prefix = r.prefix
@@ -1038,7 +1039,7 @@ func (r *rebuilder) Run(ctx context.Context) error {
 	}
 
 	start := time.Now()
-	if err := stream.Orchestrate(ctx); err != nil {
+	if err := x.OrchestrateStrict(ctx, stream); err != nil {
 		return err
 	}
 	if err := tmpWriter.Flush(); err != nil {
@@ -1606,12 +1607,17 @@ func rebuildCountIndex(ctx context.Context, rb *IndexRebuild) error {
 			Attr:    rb.Attr,
 			Op:      pb.DirectedEdge_SET,
 		}
-		sz := pl.Length(rb.StartTs, 0)
-		if sz == -1 {
-			return []*pb.DirectedEdge{}, nil
+		// Length converts an iteration error to -1. Preserve the cause so an
+		// unreadable list fails the rebuild instead of losing its count entry.
+		var sz uint32
+		if err := pl.Iterate(rb.StartTs, 0, func(*pb.Posting) error {
+			sz++
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 		for {
-			err := txn.addCountMutation(ctx, t, uint32(sz), reverse)
+			err := txn.addCountMutation(ctx, t, sz, reverse)
 			switch err {
 			case ErrRetry:
 				time.Sleep(10 * time.Millisecond)
