@@ -524,7 +524,7 @@ func TestCommitLetsAnAbandonedWarmTryAgain(t *testing.T) {
 	l := &List{key: x.DataKey(x.AttrInRootNamespace("abandonedWarmReset"), 1), mutationMap: newMutableLayer()}
 
 	require.True(t, l.tryStartUidWarm())
-	l.abandonUidWarm()
+	require.True(t, l.abandonUidWarm(l.mutationMap.committedUidsTime))
 	require.False(t, l.tryStartUidWarm())
 
 	// A commit applies in place on the cached list, because remove-on-update defaults to false, so
@@ -542,7 +542,7 @@ func TestFinishUidWarmLeavesAnAbandonedListAlone(t *testing.T) {
 	l := &List{mutationMap: newMutableLayer()}
 
 	require.True(t, l.tryStartUidWarm())
-	l.abandonUidWarm()
+	require.True(t, l.abandonUidWarm(l.mutationMap.committedUidsTime))
 	// finishUidWarm is deferred on the same path that abandons, so it must not reopen the list.
 	l.finishUidWarm()
 	require.Equal(t, uidWarmAbandoned, l.uidWarmState.Load())
@@ -571,6 +571,65 @@ func TestPublishCalculatedUidsDropsAStaleWalk(t *testing.T) {
 	// An already warmed list is left alone.
 	require.False(t, l.publishCalculatedUids(7, []uint64{3}))
 	require.Equal(t, []uint64{1, 2}, l.mutationMap.calculatedUids)
+}
+
+func TestPublishCalculatedUidsThrottlesAfterStaleDrop(t *testing.T) {
+	now := time.Unix(1_000_000, 0).UnixNano()
+	oldNow := uidWarmNow
+	uidWarmNow = func() int64 { return now }
+	t.Cleanup(func() { uidWarmNow = oldNow })
+
+	l := &List{key: x.DataKey(x.AttrInRootNamespace("warmThrottle"), 1), mutationMap: newMutableLayer()}
+	l.mutationMap.committedUidsTime = 7
+
+	require.True(t, l.tryStartUidWarm())
+	require.False(t, l.publishCalculatedUids(5, []uint64{1, 2}))
+	l.finishUidWarm()
+
+	require.False(t, l.tryStartUidWarm(),
+		"a stale drop must throttle immediate retries so a read-hot and write-hot key does not spin")
+
+	// Additional commits during the cooldown must not lift the throttle.
+	l.setMutationAfterCommit(8, 9, &pb.PostingList{
+		Postings: []*pb.Posting{{Uid: 3, PostingType: pb.Posting_REF, Op: Set}},
+	}, true)
+	require.False(t, l.tryStartUidWarm())
+
+	// Once writes quiet down and the cooldown elapses, the next reader warms and clears the throttle.
+	now += int64(uidWarmDropCooldown)
+	require.True(t, l.tryStartUidWarm())
+	require.True(t, l.publishCalculatedUids(l.mutationMap.committedUidsTime, []uint64{1, 2, 3}))
+	l.finishUidWarm()
+	require.Zero(t, l.uidWarmNotBefore.Load())
+}
+
+func TestAbandonUidWarmDoesNotParkAfterMidWalkCommit(t *testing.T) {
+	now := time.Unix(2_000_000, 0).UnixNano()
+	oldNow := uidWarmNow
+	uidWarmNow = func() int64 { return now }
+	t.Cleanup(func() { uidWarmNow = oldNow })
+
+	l := &List{key: x.DataKey(x.AttrInRootNamespace("abandonMidWalkCommit"), 1), mutationMap: newMutableLayer()}
+	copiedTs := l.mutationMap.committedUidsTime
+
+	require.True(t, l.tryStartUidWarm())
+
+	// A commit lands while the walk is running, advancing committedUidsTime.
+	l.setMutationAfterCommit(5, 10, &pb.PostingList{
+		Postings: []*pb.Posting{{Uid: 2, PostingType: pb.Posting_REF, Op: Set}},
+	}, true)
+
+	// The stale walk fails and calls abandonUidWarm with the old committedUidsTime.
+	// It must not park the new untested state, and instead throttle retries.
+	require.False(t, l.abandonUidWarm(copiedTs))
+	l.finishUidWarm()
+	require.Equal(t, uidWarmIdle, l.uidWarmState.Load())
+	require.False(t, l.tryStartUidWarm())
+
+	// After cooldown elapses, a reader can warm the newer state.
+	now += int64(uidWarmDropCooldown)
+	require.True(t, l.tryStartUidWarm())
+	l.finishUidWarm()
 }
 
 func TestResetIfCurrentLeavesADroppedEntryOut(t *testing.T) {
