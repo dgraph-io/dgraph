@@ -337,6 +337,11 @@ func TestRebuildCountIndexPreservesSplitMutations(t *testing.T) {
 	}{
 		{"insert", []*pb.DirectedEdge{{Op: pb.DirectedEdge_SET, ValueId: 50}}, []uint64{2, 3, 50, 100, 101}},
 		{"delete", []*pb.DirectedEdge{{Op: pb.DirectedEdge_DEL, ValueId: 101}}, []uint64{2, 3, 100}},
+		{"duplicate set", []*pb.DirectedEdge{{Op: pb.DirectedEdge_SET, ValueId: 2}}, []uint64{2, 3, 100, 101}},
+		{"retire last part", []*pb.DirectedEdge{
+			{Op: pb.DirectedEdge_DEL, ValueId: 100},
+			{Op: pb.DirectedEdge_DEL, ValueId: 101},
+		}, []uint64{2, 3}},
 		{"empty first part", []*pb.DirectedEdge{
 			{Op: pb.DirectedEdge_DEL, ValueId: 2},
 			{Op: pb.DirectedEdge_DEL, ValueId: 3},
@@ -367,8 +372,59 @@ func TestRebuildCountIndexPreservesSplitMutations(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []uint64{1}, listToArray(t, 0, idx, 101))
 			f.read(t, 99, tc.want)
-			f.read(t, 101, tc.want)
+			l := f.read(t, 101, tc.want)
+			l.RLock()
+			got := l.GetLength(101)
+			l.RUnlock()
+			require.Equal(t, len(tc.want), got)
+			if tc.name == "retire last part" {
+				key, err := x.SplitKey(f.key, 100)
+				require.NoError(t, err)
+				txn := f.db.NewTransactionAt(101, false)
+				defer txn.Discard()
+				part, err := txn.Get(key)
+				require.NoError(t, err)
+				require.Equal(t, uint64(100), part.Version())
+				require.Equal(t, BitEmptyPosting, part.UserMeta())
+			}
 		})
+	}
+}
+
+func TestRebuildSplitMissingTemporaryPart(t *testing.T) {
+	f := newSplitCleanupFixture(t, "data")
+	f.seedAt(t, 1)
+	f.mutate(t, 19, 20, &pb.DirectedEdge{Op: pb.DirectedEdge_SET, ValueId: 50})
+	want := []uint64{2, 3, 50, 100, 101}
+	l := f.read(t, 99, want)
+	kvs, err := l.Rollup(nil, 100)
+	require.NoError(t, err)
+	require.Len(t, kvs, 3)
+	require.NoError(t, stageSplitRollup(kvs))
+
+	// Simulate an incomplete temporary snapshot. Even the readable first
+	// part must stay at its original version if the last part is missing.
+	tmp, err := badger.OpenManaged(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tmp.Close()) }()
+	writer := NewTxnWriter(tmp)
+	for _, kv := range kvs[:2] {
+		require.NoError(t, writer.SetAt(kv.Key, kv.Value, kv.UserMeta[0], 2))
+	}
+	require.NoError(t, writer.Flush())
+	reader := tmp.NewTransactionAt(2, false)
+	defer reader.Discard()
+	require.ErrorIs(t, publishSplitRollup(reader, f.key, 100), badger.ErrKeyNotFound)
+
+	f.reopen(t)
+	f.read(t, 101, want)
+	txn := f.db.NewTransactionAt(101, false)
+	defer txn.Discard()
+	wantVersions := []uint64{20, 1, 1}
+	for i, kv := range kvs {
+		item, err := txn.Get(kv.Key)
+		require.NoError(t, err)
+		require.Equal(t, wantVersions[i], item.Version())
 	}
 }
 

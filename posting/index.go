@@ -872,6 +872,68 @@ func decodeUint64MatrixUnsafe(data []byte, matrix *[][]uint64) error {
 	return nil
 }
 
+// bitRebuildSplit is private to the temporary index. The parent carries a
+// directory of part keys, including empty markers for retired parts that no
+// longer appear in PostingList.Splits. The part values stay in separate KVs.
+const bitRebuildSplit byte = 0x20
+
+func stageSplitRollup(kvs []*bpb.KV) error {
+	group := &bpb.KVList{Kv: []*bpb.KV{kvs[0]}}
+	for _, part := range kvs[1:] {
+		group.Kv = append(group.Kv, &bpb.KV{Key: part.Key})
+	}
+	value, err := proto.Marshal(group)
+	if err != nil {
+		return err
+	}
+	kvs[0] = &bpb.KV{Key: kvs[0].Key, Value: value, UserMeta: []byte{bitRebuildSplit}}
+	return nil
+}
+
+// publishSplitRollup runs in Send so a missing temporary part fails the
+// rebuild. Resolve the entire group before writing anything to the main store.
+func publishSplitRollup(tmp *badger.Txn, key []byte, startTs uint64) error {
+	header, err := tmp.Get(key)
+	if err != nil {
+		return err
+	}
+	var group bpb.KVList
+	if err := header.Value(func(val []byte) error { return proto.Unmarshal(val, &group) }); err != nil {
+		return err
+	}
+	if len(group.Kv) < 2 || !bytes.Equal(group.Kv[0].Key, key) || len(group.Kv[0].UserMeta) != 1 {
+		return errors.New("invalid split rollup in temporary index")
+	}
+	for _, kv := range group.Kv[1:] {
+		if len(kv.Key) != len(key)+8 || kv.Key[0] != x.ByteSplit || !bytes.Equal(kv.Key[1:len(key)], key[1:]) {
+			return errors.New("invalid split key in temporary index")
+		}
+		part, err := tmp.Get(kv.Key)
+		if err != nil {
+			return errors.Wrap(err, "reading a split part from the temporary index")
+		}
+		kv.Value, err = part.ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		kv.UserMeta = []byte{part.UserMeta()}
+	}
+
+	// Start a fresh batch at one timestamp so unrelated writes cannot split
+	// a list that fits in one Badger transaction. Larger lists retain Badger's
+	// normal batch splitting behavior.
+	writer := pstore.NewWriteBatchAt(startTs)
+	defer writer.Cancel()
+	for _, kv := range group.Kv {
+		entry := badger.NewEntry(kv.Key, kv.Value).WithMeta(kv.UserMeta[0]).WithDiscard()
+		if err := writer.SetEntry(entry); err != nil {
+			return err
+		}
+		MemLayerInstance.del(kv.Key)
+	}
+	return writer.Flush()
+}
+
 func (r *rebuilder) Run(ctx context.Context) error {
 	if r.startTs == 0 {
 		glog.Infof("maxassigned is 0, no indexing work for predicate %s", r.attr)
@@ -991,6 +1053,12 @@ func (r *rebuilder) Run(ctx context.Context) error {
 			}
 		}
 
+		if len(kvs) > 1 {
+			if err := stageSplitRollup(kvs); err != nil {
+				return nil, err
+			}
+		}
+
 		for _, kv := range kvs {
 			version := atomic.AddUint64(&counter, 1)
 			kv.Version = version
@@ -1056,14 +1124,20 @@ func (r *rebuilder) Run(ctx context.Context) error {
 	}()
 
 	writer := pstore.NewManagedWriteBatch()
+	defer writer.Cancel()
 	tmpStream := tmpDB.NewStreamAt(counter)
+	// Only visit parents and index keys. Each split parent owns its parts.
+	tmpStream.Prefix = []byte{x.DefaultPrefix}
 	tmpStream.LogPrefix = fmt.Sprintf("Rebuilding index for predicate %s (2/2):", r.attr)
 	tmpStream.KeyToList = func(key []byte, itr *badger.Iterator) (*bpb.KVList, error) {
 		// Phase one already rolled up the source at r.startTs. Its version in
 		// tmpDB is just a sequence number. Rolling up a split parent again
-		// would use that number to read older parts from pstore. Copy the
-		// latest complete record for each key, including parts and empty markers.
+		// would use that number to read older parts from pstore.
 		item := itr.Item()
+		if item.UserMeta() == bitRebuildSplit {
+			kv := &bpb.KV{Key: key, UserMeta: []byte{bitRebuildSplit}}
+			return &bpb.KVList{Kv: []*bpb.KV{kv}}, nil
+		}
 		if meta := item.UserMeta(); meta == BitCompletePosting || meta == BitEmptyPosting {
 			value, err := item.ValueCopy(nil)
 			if err != nil {
@@ -1092,6 +1166,11 @@ func (r *rebuilder) Run(ctx context.Context) error {
 			kv := &bpb.KV{}
 			if err := proto.Unmarshal(slice, kv); err != nil {
 				return err
+			}
+			if len(kv.UserMeta) == 1 && kv.UserMeta[0] == bitRebuildSplit {
+				reader := tmpDB.NewTransactionAt(counter, false)
+				defer reader.Discard()
+				return publishSplitRollup(reader, kv.Key, r.startTs)
 			}
 			// We choose to write the PL at r.startTs, so it won't be read by txns,
 			// which occurred before this schema mutation.
