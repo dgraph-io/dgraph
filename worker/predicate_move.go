@@ -65,6 +65,9 @@ func batchAndProposeKeyValues(ctx context.Context, kvs chan *pb.KVS) error {
 	var pk x.ParsedKey
 
 	for kvPayload := range kvs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		buf := z.NewBufferSlice(kvPayload.GetData())
 		err := buf.SliceIterate(func(s []byte) error {
 			kv := &bpb.KV{}
@@ -106,6 +109,9 @@ func batchAndProposeKeyValues(ctx context.Context, kvs chan *pb.KVS) error {
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if size > 0 {
 		// Propose remaining keys.
 		if err := n.proposeAndWait(ctx, proposal); err != nil {
@@ -128,34 +134,40 @@ func (w *grpcWorker) ReceivePredicate(stream pb.Worker_ReceivePredicateServer) e
 	mu.Lock()
 	defer mu.Unlock()
 
+	glog.Infof("Got ReceivePredicate. Group: %d. Am leader: %v",
+		groups().groupId(), groups().Node.AmLeader())
+	return receivePredicateStream(stream, batchAndProposeKeyValues)
+}
+
+func receivePredicateStream(stream pb.Worker_ReceivePredicateServer,
+	apply func(context.Context, chan *pb.KVS) error) error {
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+
 	// Values can be pretty big so having less buffer is safer.
 	kvs := make(chan *pb.KVS, 3)
 	che := make(chan error, 1)
 	// We can use count to check the number of posting lists returned in tests.
 	count := 0
-	ctx := stream.Context()
-	payload := &api.Payload{}
-
-	glog.Infof("Got ReceivePredicate. Group: %d. Am leader: %v",
-		groups().groupId(), groups().Node.AmLeader())
-
 	go func() {
-		// Takes care of throttling and batching.
-		che <- batchAndProposeKeyValues(ctx, kvs)
+		che <- apply(ctx, kvs)
 	}()
+
+	// A failed receive must unblock the consumer without flushing a partial batch.
+	abort := func(err error) error {
+		cancel()
+		close(kvs)
+		<-che
+		return err
+	}
 	for {
 		kvBuf, err := stream.Recv()
 		if err == io.EOF {
-			payload.Data = []byte(fmt.Sprintf("%d", count))
-			if err := stream.SendAndClose(payload); err != nil {
-				glog.Errorf("Received %d keys. Error in loop: %v", count, err)
-				return err
-			}
 			break
 		}
 		if err != nil {
 			glog.Errorf("Received %d keys. Error in loop: %v", count, err)
-			return err
+			return abort(err)
 		}
 		glog.V(2).Infof("Received batch of size: %s", humanize.IBytes(uint64(len(kvBuf.Data))))
 
@@ -165,25 +177,29 @@ func (w *grpcWorker) ReceivePredicate(stream pb.Worker_ReceivePredicateServer) e
 			return nil
 		}); err != nil {
 			glog.Errorf("error while counting in buf: %v\n", err)
-			return err
+			return abort(err)
 		}
 
 		select {
 		case kvs <- kvBuf:
 		case <-ctx.Done():
-			close(kvs)
-			<-che
-			glog.Infof("Received %d keys. Context deadline\n", count)
-			return ctx.Err()
+			return abort(ctx.Err())
 		case err := <-che:
 			glog.Infof("Received %d keys. Error via channel: %v\n", count, err)
 			return err
 		}
 	}
+
+	// Only acknowledge EOF once the final proposal has succeeded.
 	close(kvs)
-	err := <-che
-	glog.Infof("Proposed %d keys. Error: %v\n", count, err)
-	return err
+	if err := <-che; err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	glog.Infof("Proposed %d keys.", count)
+	return stream.SendAndClose(&api.Payload{Data: []byte(strconv.Itoa(count))})
 }
 
 func (w *grpcWorker) MovePredicate(ctx context.Context,
@@ -264,13 +280,18 @@ func movePredicateHelper(ctx context.Context, in *pb.MovePredicatePayload) error
 	}
 	defer closer.Done()
 
-	span := trace.SpanFromContext(ctx)
-
 	pl := groups().Leader(in.DestGid)
 	if pl == nil {
 		return errors.Errorf("Unable to find a connection for group: %d\n", in.DestGid)
 	}
-	c := pb.NewWorkerClient(pl.Get())
+	return sendPredicateStream(ctx, in, pb.NewWorkerClient(pl.Get()))
+}
+
+func sendPredicateStream(ctx context.Context, in *pb.MovePredicatePayload, c pb.WorkerClient) error {
+	span := trace.SpanFromContext(ctx)
+	// Abort the RPC on a local read failure without sending a successful EOF.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	out, err := c.ReceivePredicate(ctx)
 	if err != nil {
 		return errors.Wrapf(err, "while calling ReceivePredicate")
@@ -344,7 +365,7 @@ func movePredicateHelper(ctx context.Context, in *pb.MovePredicatePayload) error
 	}
 	span.AddEvent("Starting stream list orchestrate", trace.WithAttributes(
 		attribute.String("predicate", in.Predicate)))
-	if err := stream.Orchestrate(out.Context()); err != nil {
+	if err := x.OrchestrateStrict(out.Context(), stream); err != nil {
 		return err
 	}
 
@@ -357,9 +378,8 @@ func movePredicateHelper(ctx context.Context, in *pb.MovePredicatePayload) error
 		return err
 	}
 
-	msg := fmt.Sprintf("Receiver %s says it got %d keys.\n", pl.Addr, recvCount)
 	span.AddEvent("Moving predicate", trace.WithAttributes(
 		attribute.String("predicate", in.Predicate)))
-	glog.Infof(msg)
+	glog.Infof("Receiver group %d says it got %d keys.", in.DestGid, recvCount)
 	return nil
 }
