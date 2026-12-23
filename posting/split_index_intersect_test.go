@@ -91,6 +91,8 @@ func TestSplitIndexIntersection(t *testing.T) {
 		in, want []uint64
 	}{
 		{0, nil, nil},
+		{0, []uint64{0, 0, 2, 2, 3}, []uint64{2, 3}},
+		{math.MaxUint64, []uint64{2, 2, 3}, nil},
 		{0, []uint64{1, 2, 3, 99, 100, 101, 102}, []uint64{2, 3, 100, 101}},
 		{2, []uint64{2, 3, 3, 99, 100, 101}, []uint64{3, 100, 101}},
 		{99, []uint64{1, 3, 100, 101}, []uint64{100, 101}},
@@ -152,11 +154,35 @@ func TestSplitIndexBlockBoundaries(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{511, 513, 4097, 4099}, out.Uids)
+}
 
-	for _, in := range [][]uint64{{511, 511}, {511, 511, 513}} {
-		out, err := l.Uids(ListOptions{ReadTs: 10, Intersect: &pb.List{Uids: in}})
-		require.NoError(t, err)
-		require.Equal(t, slices.Compact(slices.Clone(in)), out.Uids)
+func TestSplitIndexDuplicateCandidates(t *testing.T) {
+	setSplitIndexIntersection(t, true)
+	l := oddSplitIndex(t, 2, 2049)
+	// Each full block holds 256 odd UIDs. 511 ends a block, 4097 ends
+	// the first split, and 4099 starts the next one.
+	for _, tc := range []struct {
+		name     string
+		after    uint64
+		in, want []uint64
+	}{
+		{"within block", 0, []uint64{3, 3, 4, 4, 5}, []uint64{3, 5}},
+		{"block end", 0, []uint64{511, 511, 511}, []uint64{511}},
+		{"adjacent blocks", 0, []uint64{511, 511, 512, 512, 513, 513}, []uint64{511, 513}},
+		{"skip blocks", 0, []uint64{511, 511, 3585, 3585}, []uint64{511, 3585}},
+		{"split boundary", 0, []uint64{4097, 4097, 4099, 4099}, []uint64{4097, 4099}},
+		{"cursor", 511, []uint64{511, 511, 513, 513}, []uint64{513}},
+		{"all excluded", 4099, []uint64{4097, 4099, 4099}, nil},
+		{"all misses", 0, []uint64{512, 512, 514, 514}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &pb.List{Uids: slices.Clone(tc.in)}
+			opt := ListOptions{ReadTs: 10, AfterUid: tc.after, Intersect: in}
+			out, err := l.Uids(opt)
+			require.NoError(t, err)
+			require.True(t, slices.Equal(tc.want, out.Uids), "want %v, got %v", tc.want, out.Uids)
+			require.Equal(t, tc.in, in.Uids)
+		})
 	}
 }
 
@@ -167,10 +193,10 @@ func TestSplitIndexGuards(t *testing.T) {
 	opt := ListOptions{ReadTs: 10, Intersect: &pb.List{Uids: []uint64{2, 7, 513}}}
 	require.True(t, l.canIntersectIndexSplits(opt, false))
 	require.False(t, l.canIntersectIndexSplits(opt, true))
-	for _, in := range [][]uint64{{511, 511}, {513, 7}, {math.MaxUint64}} {
-		opt.Intersect.Uids = in
-		require.False(t, l.canIntersectIndexSplits(opt, false))
-	}
+	opt.Intersect.Uids = []uint64{511, 511, 513}
+	require.True(t, l.canIntersectIndexSplits(opt, false))
+	opt.Intersect.Uids = []uint64{7, math.MaxUint64}
+	require.False(t, l.canIntersectIndexSplits(opt, false))
 }
 
 func TestSplitIndexIntersectionAgainstReference(t *testing.T) {
@@ -186,8 +212,11 @@ func TestSplitIndexIntersectionAgainstReference(t *testing.T) {
 			candidates = append(candidates, uint64(1+rng.Intn(parts*width*2+1000)))
 		}
 		slices.Sort(candidates)
-		candidates = slices.Compact(candidates)
-		for _, uid := range candidates {
+		// Keep duplicates in the input and compute the expected set independently.
+		for i, uid := range candidates {
+			if i > 0 && uid == candidates[i-1] {
+				continue
+			}
 			if uid > after && uid%2 == 1 && uid < parts*width*2 {
 				want = append(want, uid)
 			}
@@ -212,6 +241,8 @@ func BenchmarkSplitIndexIntersection(b *testing.B) {
 		count, first, step int
 	}{
 		{"spread", 128, 1, 15747},
+		{"outer", 128, 1, 15747},
+		{"repeated", 128, 511, 15360},
 		{"clustered", 128, 1, 17},
 		{"dense", 500000, 1, 4},
 		{"empty", 0, 0, 0},
@@ -219,24 +250,42 @@ func BenchmarkSplitIndexIntersection(b *testing.B) {
 		{"allMiss", 60000, 2, 32},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			candidates := make([]uint64, tc.count)
-			want := 0
-			for j := range candidates {
+			candidates := make([]uint64, 0, tc.count)
+			var want []uint64
+			for j := range tc.count {
 				uid := uint64(tc.first + j*tc.step)
-				candidates[j] = uid
+				// Match the spread case's endpoints and hit count, but put
+				// half the candidates in each of the two outermost parts.
+				if tc.name == "outer" {
+					const stride = 3901
+					if j < tc.count/2 {
+						uid = uint64(tc.first + j*stride)
+					} else {
+						last := tc.first + (tc.count-1)*tc.step
+						uid = uint64(last - (tc.count-1-j)*stride)
+					}
+				}
+				candidates = append(candidates, uid)
+				if tc.name == "repeated" {
+					candidates = append(candidates, uid)
+				}
 				if uid%2 == 1 && uid < parts*width*2 {
-					want++
+					want = append(want, uid)
 				}
 			}
 			opt := ListOptions{ReadTs: 20, Intersect: &pb.List{Uids: candidates}}
 			for _, mode := range []string{"off", "on"} {
 				b.Run(mode, func(b *testing.B) {
 					setSplitIndexIntersection(b, mode == "on")
+					// Verify the ordered result before timing the intersection.
+					got, err := l.Uids(opt)
+					require.NoError(b, err)
+					require.True(b, slices.Equal(want, got.GetUids()), "unexpected UID intersection")
 					b.ReportAllocs()
 					for b.Loop() {
 						out, err := l.Uids(opt)
-						if err != nil || len(out.GetUids()) != want {
-							b.Fatalf("want %d, got %d (%v)", want, len(out.GetUids()), err)
+						if err != nil || len(out.GetUids()) != len(want) {
+							b.Fatalf("want %d, got %d (%v)", len(want), len(out.GetUids()), err)
 						}
 					}
 				})

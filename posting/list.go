@@ -729,7 +729,7 @@ func (it *pIterator) posting() *pb.Posting {
 type ListOptions struct {
 	ReadTs    uint64
 	AfterUid  uint64   // Any UIDs returned must be after this value.
-	Intersect *pb.List // Intersect results with this list of UIDs.
+	Intersect *pb.List // Intersect with these UIDs in nondecreasing order.
 	First     int
 }
 
@@ -1875,15 +1875,9 @@ func (l *List) canIntersectIndexSplits(opt ListOptions, bounded bool) bool {
 	if err != nil || !pk.IsIndex() {
 		return false
 	}
-	// Require a sorted set so each seek advances beyond the previous block.
-	// Keep the sentinel UID on the original iterator path.
+	// Intersection candidates are sorted, so the sentinel can only be last.
 	uids := opt.Intersect.Uids
-	for i, uid := range uids {
-		if uid == math.MaxUint64 || (i > 0 && uid <= uids[i-1]) {
-			return false
-		}
-	}
-	return true
+	return len(uids) == 0 || uids[len(uids)-1] != math.MaxUint64
 }
 
 // intersectIndexSplits intersects an immutable index with sorted candidates.
@@ -1894,14 +1888,16 @@ func (l *List) intersectIndexSplits(after uint64, candidates []uint64) (*pb.List
 	splits := l.plist.Splits
 	// Iterate uses an exclusive cursor. Drop the prefix before consulting the
 	// decoder, whose SeekStart cursor is inclusive.
-	start := sort.Search(len(candidates), func(i int) bool { return candidates[i] > after })
-	candidates = candidates[start:]
+	if len(candidates) > 0 && candidates[0] <= after {
+		start := sort.Search(len(candidates), func(i int) bool { return candidates[i] > after })
+		candidates = candidates[start:]
+	}
 	out := &pb.List{}
 	for len(candidates) > 0 {
 		// Each split owns [start, next start). The first split starts at 1.
 		next := sort.Search(len(splits), func(i int) bool { return splits[i] > candidates[0] })
 		end := len(candidates)
-		if next < len(splits) {
+		if next < len(splits) && candidates[end-1] >= splits[next] {
 			end = sort.Search(len(candidates), func(i int) bool { return candidates[i] >= splits[next] })
 		}
 		if next > 0 {
@@ -1916,18 +1912,35 @@ func (l *List) intersectIndexSplits(after uint64, candidates []uint64) (*pb.List
 	return out, nil
 }
 
-// intersectIndexBlocks appends matches from one part. The candidates are
-// strictly increasing, so any unconsumed UID is beyond the current block.
+// intersectIndexBlocks appends matches from one part without modifying the
+// sorted candidates, which may be shared by multiple filters.
 func intersectIndexBlocks(pack *pb.UidPack, candidates []uint64, out *[]uint64) {
 	dec := codec.Decoder{Pack: pack}
 	block := dec.Seek(candidates[0], codec.SeekStart)
 	for len(block) > 0 {
 		_, n := algo.IntersectWithLin(block, candidates, out)
-		candidates = candidates[n:]
-		if len(candidates) == 0 {
+		next := dec.BlockIdx() + 1
+		if n == len(candidates) || next == len(pack.Blocks) {
 			return
 		}
-		block = dec.SeekToBlock(candidates[0], codec.SeekCurrent)
+
+		// A match on the last UID can leave duplicates at the cursor.
+		// Skip them and any misses in the gap before the next block.
+		base := pack.Blocks[next].Base
+		if candidates[len(candidates)-1] < base {
+			return
+		}
+		for candidates[n] < base {
+			n++
+		}
+		candidates = candidates[n:]
+
+		// Adjacent blocks need no binary search.
+		if next+1 == len(pack.Blocks) || candidates[0] < pack.Blocks[next+1].Base {
+			block = dec.Next()
+		} else {
+			block = dec.SeekToBlock(candidates[0], codec.SeekCurrent)
+		}
 	}
 }
 
