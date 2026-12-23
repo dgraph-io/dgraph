@@ -329,6 +329,49 @@ func TestCountReverseIndexEmptyPosting(t *testing.T) {
 	l.RUnlock()
 }
 
+func TestRebuildCountIndexPreservesSplitMutations(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edges []*pb.DirectedEdge
+		want  []uint64
+	}{
+		{"insert", []*pb.DirectedEdge{{Op: pb.DirectedEdge_SET, ValueId: 50}}, []uint64{2, 3, 50, 100, 101}},
+		{"delete", []*pb.DirectedEdge{{Op: pb.DirectedEdge_DEL, ValueId: 101}}, []uint64{2, 3, 100}},
+		{"empty first part", []*pb.DirectedEdge{
+			{Op: pb.DirectedEdge_DEL, ValueId: 2},
+			{Op: pb.DirectedEdge_DEL, ValueId: 3},
+		}, []uint64{100, 101}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSplitCleanupFixture(t, "data")
+			// The first temporary version is 2. Make the original parts visible
+			// at that version, but commit the mutation after it.
+			f.seedAt(t, 1)
+			f.mutate(t, 19, 20, tc.edges...)
+			f.read(t, 99, tc.want)
+
+			rb := IndexRebuild{
+				Attr:          f.attr,
+				StartTs:       100,
+				OldSchema:     &pb.SchemaUpdate{Predicate: f.attr, ValueType: pb.Posting_UID, List: true},
+				CurrentSchema: &pb.SchemaUpdate{Predicate: f.attr, ValueType: pb.Posting_UID, List: true, Count: true},
+			}
+			schema.State().SetMutSchema(f.attr, rb.CurrentSchema)
+			t.Cleanup(func() { schema.State().DeleteMutSchema(f.attr) })
+			require.NoError(t, rb.BuildIndexes(schema.GetWriteContext(t.Context())))
+
+			// A correct count entry alone does not guarantee the source survived.
+			f.reopen(t)
+			countKey := x.CountKey(f.attr, uint32(len(tc.want)), false)
+			idx, err := readPostingListFromDisk(countKey, f.db, 101)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{1}, listToArray(t, 0, idx, 101))
+			f.read(t, 99, tc.want)
+			f.read(t, 101, tc.want)
+		})
+	}
+}
+
 func TestRebuildTokIndex(t *testing.T) {
 	addEdgeToValue(t, x.AttrInRootNamespace("name2"), 91, "Michonne", uint64(1), uint64(2))
 	addEdgeToValue(t, x.AttrInRootNamespace("name2"), 92, "David", uint64(3), uint64(4))

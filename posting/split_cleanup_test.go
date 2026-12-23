@@ -271,15 +271,21 @@ func (f *splitCleanupFixture) write(t *testing.T, kvs []*bpb.KV) {
 }
 
 func (f *splitCleanupFixture) seed(t *testing.T) {
+	f.seedAt(t, 10)
+}
+
+func (f *splitCleanupFixture) seedAt(t *testing.T, ts uint64) {
 	t.Helper()
 	kv := MarshalPostingList(&pb.PostingList{Splits: []uint64{1, 100}}, nil)
-	kv.Key, kv.Version = f.key, 10
+	kv.Key, kv.Version = f.key, ts
 	kvs := []*bpb.KV{kv}
 	for start, uids := range map[uint64][]uint64{1: {2, 3}, 100: {100, 101}} {
 		key, err := x.SplitKey(f.key, start)
 		require.NoError(t, err)
-		kv := MarshalPostingList(&pb.PostingList{Pack: codec.Encode(uids, blockSize)}, nil)
-		kv.Key, kv.Version = key, 10
+		pack := codec.Encode(uids, blockSize)
+		kv := MarshalPostingList(&pb.PostingList{Pack: pack}, nil)
+		codec.FreePack(pack)
+		kv.Key, kv.Version = key, ts
 		kvs = append(kvs, kv)
 	}
 	f.write(t, kvs)

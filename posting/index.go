@@ -1059,14 +1059,26 @@ func (r *rebuilder) Run(ctx context.Context) error {
 	tmpStream := tmpDB.NewStreamAt(counter)
 	tmpStream.LogPrefix = fmt.Sprintf("Rebuilding index for predicate %s (2/2):", r.attr)
 	tmpStream.KeyToList = func(key []byte, itr *badger.Iterator) (*bpb.KVList, error) {
+		// Phase one already rolled up the source at r.startTs. Its version in
+		// tmpDB is just a sequence number. Rolling up a split parent again
+		// would use that number to read older parts from pstore. Copy the
+		// latest complete record for each key, including parts and empty markers.
+		item := itr.Item()
+		if meta := item.UserMeta(); meta == BitCompletePosting || meta == BitEmptyPosting {
+			value, err := item.ValueCopy(nil)
+			if err != nil {
+				return nil, errors.Wrap(err, "reading a rolled-up record from the temporary index")
+			}
+			MemLayerInstance.del(key)
+			kv := &bpb.KV{Key: key, Value: value, UserMeta: []byte{meta}, Version: item.Version()}
+			return &bpb.KVList{Kv: []*bpb.KV{kv}}, nil
+		}
+
+		// Deltas still need to be merged with earlier versions of the same key.
 		l, err := ReadPostingList(key, itr)
 		if err != nil {
-			return nil, errors.Wrap(err, "error in reading posting list from pstore")
+			return nil, errors.Wrap(err, "reading a posting list from the temporary index")
 		}
-		// No need to write a loop after ReadPostingList to skip unread entries
-		// for a given key because we only wrote BitDeltaPosting to temp badger.
-		// We can write the data at their original timestamp in pstore badger.
-		// We do the rollup at MaxUint64 so that we don't change the timestamp of resulting list.
 		kvs, err := l.Rollup(nil, math.MaxUint64)
 		if err != nil {
 			return nil, err
