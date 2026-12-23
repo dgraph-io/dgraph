@@ -771,6 +771,25 @@ func BenchmarkAddMutationWithIndex(b *testing.B) {
 	}
 }
 
+func TestSortIndexCandidates(t *testing.T) {
+	previous := x.Config.EnableSplitIndexIntersection
+	t.Cleanup(func() { x.Config.EnableSplitIndexIntersection = previous })
+	path := &pb.List{Uids: []uint64{2, 17, 4, 18}}
+
+	x.Config.EnableSplitIndexIntersection = false
+	require.Same(t, path, new(intersectedList).indexCandidates(path))
+
+	x.Config.EnableSplitIndexIntersection = true
+	sorted := &pb.List{Uids: []uint64{2, 4, 4, 17, 18}}
+	require.Same(t, sorted, new(intersectedList).indexCandidates(sorted))
+
+	var row intersectedList
+	candidates := row.indexCandidates(path)
+	require.Equal(t, []uint64{2, 4, 17, 18}, candidates.Uids)
+	require.Equal(t, []uint64{2, 17, 4, 18}, path.Uids)
+	require.Same(t, candidates, row.indexCandidates(path))
+}
+
 func TestRemoveDuplicates(t *testing.T) {
 	toSet := func(uids []uint64) map[uint64]struct{} {
 		m := make(map[uint64]struct{})

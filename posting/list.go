@@ -729,7 +729,7 @@ func (it *pIterator) posting() *pb.Posting {
 type ListOptions struct {
 	ReadTs    uint64
 	AfterUid  uint64   // Any UIDs returned must be after this value.
-	Intersect *pb.List // Intersect results with this list of UIDs.
+	Intersect *pb.List // Intersect with these UIDs in nondecreasing order.
 	First     int
 }
 
@@ -1864,6 +1864,86 @@ func (l *List) canUseCalculatedUids(readTs uint64) bool {
 		readTs >= l.mutationMap.committedUidsTime
 }
 
+// canIntersectIndexSplits restricts the compressed path to immutable index
+// parts. Data lists can include scalar postings and must still check their type.
+func (l *List) canIntersectIndexSplits(opt ListOptions, bounded bool) bool {
+	if bounded || opt.Intersect == nil || len(l.plist.Splits) == 0 ||
+		l.mutationMap.len() != 0 || opt.ReadTs < l.minTs {
+		return false
+	}
+	pk, err := x.Parse(l.key)
+	if err != nil || !pk.IsIndex() {
+		return false
+	}
+	// Intersection candidates are sorted, so the sentinel can only be last.
+	uids := opt.Intersect.Uids
+	return len(uids) == 0 || uids[len(uids)-1] != math.MaxUint64
+}
+
+// intersectIndexSplits intersects an immutable index with sorted candidates.
+// A common term can span millions of UIDs. Read only parts containing candidates
+// and avoid materializing every UID between the first and last candidate.
+// The caller holds the read lock and has checked the read timestamp.
+func (l *List) intersectIndexSplits(after uint64, candidates []uint64) (*pb.List, error) {
+	splits := l.plist.Splits
+	// Iterate uses an exclusive cursor. Drop the prefix before consulting the
+	// decoder, whose SeekStart cursor is inclusive.
+	if len(candidates) > 0 && candidates[0] <= after {
+		start := sort.Search(len(candidates), func(i int) bool { return candidates[i] > after })
+		candidates = candidates[start:]
+	}
+	out := &pb.List{}
+	for len(candidates) > 0 {
+		// Each split owns [start, next start). The first split starts at 1.
+		next := sort.Search(len(splits), func(i int) bool { return splits[i] > candidates[0] })
+		end := len(candidates)
+		if next < len(splits) && candidates[end-1] >= splits[next] {
+			end = sort.Search(len(candidates), func(i int) bool { return candidates[i] >= splits[next] })
+		}
+		if next > 0 {
+			part, err := l.readListPart(splits[next-1])
+			if err != nil {
+				return nil, err
+			}
+			intersectIndexBlocks(part.Pack, candidates[:end], &out.Uids)
+		}
+		candidates = candidates[end:]
+	}
+	return out, nil
+}
+
+// intersectIndexBlocks appends matches from one part without modifying the
+// sorted candidates, which may be shared by multiple filters.
+func intersectIndexBlocks(pack *pb.UidPack, candidates []uint64, out *[]uint64) {
+	dec := codec.Decoder{Pack: pack}
+	block := dec.Seek(candidates[0], codec.SeekStart)
+	for len(block) > 0 {
+		_, n := algo.IntersectWithLin(block, candidates, out)
+		next := dec.BlockIdx() + 1
+		if n == len(candidates) || next == len(pack.Blocks) {
+			return
+		}
+
+		// A match on the last UID can leave duplicates at the cursor.
+		// Skip them and any misses in the gap before the next block.
+		base := pack.Blocks[next].Base
+		if candidates[len(candidates)-1] < base {
+			return
+		}
+		for candidates[n] < base {
+			n++
+		}
+		candidates = candidates[n:]
+
+		// Adjacent blocks need no binary search.
+		if next+1 == len(pack.Blocks) || candidates[0] < pack.Blocks[next+1].Base {
+			block = dec.Next()
+		} else {
+			block = dec.SeekToBlock(candidates[0], codec.SeekCurrent)
+		}
+	}
+}
+
 // Uids returns the UIDs given some query params.
 // We have to apply the filtering before applying (offset, count).
 // WARNING: Calling this function just to get UIDs is expensive
@@ -1910,6 +1990,11 @@ func (l *List) Uids(opt ListOptions) (*pb.List, error) {
 			}
 			algo.IntersectCompressedWith(l.plist.Pack, opt.AfterUid, opt.Intersect, out)
 			return out, nil, false
+		}
+
+		if x.Config.EnableSplitIndexIntersection && l.canIntersectIndexSplits(opt, bounded) {
+			result, err := l.intersectIndexSplits(opt.AfterUid, opt.Intersect.Uids)
+			return result, err, false
 		}
 
 		approxLen := l.approxLen()

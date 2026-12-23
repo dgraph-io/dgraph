@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -594,12 +595,28 @@ func fetchValues(ctx context.Context, in *pb.Query, idx int, or chan orderResult
 }
 
 type intersectedList struct {
+	candidates      *pb.List
 	offset          int
 	ulist           *pb.List
 	skippedUids     *pb.List
 	values          []types.Val
 	uset            map[uint64]struct{}
 	multiSortOffset int32
+}
+
+// Rows from a path variable can retain traversal order. Prepare each row
+// once for all index buckets, leaving the original available to the parallel
+// non-index sort and to the code that appends nodes with missing values.
+func (il *intersectedList) indexCandidates(row *pb.List) *pb.List {
+	if il.candidates == nil {
+		il.candidates = row
+		if x.Config.EnableSplitIndexIntersection && !slices.IsSorted(row.GetUids()) {
+			uids := slices.Clone(row.Uids)
+			slices.Sort(uids)
+			il.candidates = &pb.List{Uids: uids}
+		}
+	}
+	return il.candidates
 }
 
 // intersectBucket intersects every UID list in the UID matrix with the
@@ -634,7 +651,7 @@ func intersectBucket(ctx context.Context, ts *pb.SortMessage, token string,
 
 		// Intersect index with i-th input UID list.
 		listOpt := posting.ListOptions{
-			Intersect: ul,
+			Intersect: il.indexCandidates(ul),
 			ReadTs:    ts.ReadTs,
 			First:     0, // TODO: Should we set the first N here?
 		}
