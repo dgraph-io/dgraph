@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/schema"
 	"github.com/dgraph-io/dgraph/v25/types"
@@ -645,4 +646,43 @@ func TestCountDeleteOwnSetAcrossMutations(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, uids.Uids)
 	}
+}
+
+// Another request of the same transaction can finish, and call FillContext(), while a mutation holds a list it
+// is about to write to. That write must not be lost.
+func TestFillContextKeepsConcurrentMutation(t *testing.T) {
+	require.NoError(t, pstore.DropAll())
+	MemLayerInstance.clear()
+	require.NoError(t, schema.ParseBytes([]byte("testcountfill: [uid] @count @reverse ."), 1))
+	attr := x.AttrInRootNamespace("testcountfill")
+
+	startTs, commitTs := uint64(20), uint64(21)
+	txn := Oracle().RegisterStartTs(startTs)
+	get := func() *List {
+		l, err := txn.Get(x.DataKey(attr, 1))
+		require.NoError(t, err)
+		return l
+	}
+	apply := func(l *List, op pb.DirectedEdge_Op) {
+		edge := &pb.DirectedEdge{ValueId: 23, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+		require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
+	}
+
+	apply(get(), pb.DirectedEdge_SET)
+	txn.Update()
+
+	apply(get(), pb.DirectedEdge_DEL)
+	l := get()
+	txn.FillContext(&api.TxnContext{}, 1) // The first request's response.
+	apply(l, pb.DirectedEdge_SET)
+	txn.Update()
+
+	txn.UpdateCachedKeys(commitTs)
+	writer := NewTxnWriter(pstore)
+	require.NoError(t, txn.CommitToDisk(writer, commitTs))
+	require.NoError(t, writer.Flush())
+
+	stored, err := GetNoStore(x.DataKey(attr, 1), 22)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{23}, uids(stored, 22))
 }
