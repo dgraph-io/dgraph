@@ -622,13 +622,13 @@ func Timestamps(ctx context.Context, num *pb.Num) (*pb.AssignedIds, error) {
 // groups().groupId() is not meaningful; group 1 is the lone data group.
 const embeddedDefaultGroup uint32 = 1
 
-func fillTxnContext(tctx *api.TxnContext, startTs uint64, isErrored bool) {
+func fillTxnContext(tctx *api.TxnContext, startTs uint64) {
 	if txn := posting.Oracle().GetTxn(startTs); txn != nil {
 		gid := embeddedDefaultGroup
 		if !hooks.IsEnabled() {
 			gid = groups().groupId()
 		}
-		txn.FillContext(tctx, gid, isErrored)
+		txn.FillContext(tctx, gid)
 	}
 	// We do not need to fill linread mechanism anymore, because transaction
 	// start ts is sufficient to wait for, to achieve lin reads.
@@ -910,8 +910,7 @@ func (w *grpcWorker) proposeAndWait(ctx context.Context, txnCtx *api.TxnContext,
 
 	node := groups().Node
 	err := node.proposeAndWait(ctx, &pb.Proposal{Mutations: m})
-	// When we are filling txn context, we don't need to update latest delta if the transaction has failed.
-	fillTxnContext(txnCtx, m.StartTs, err != nil)
+	fillTxnContext(txnCtx, m.StartTs)
 	return err
 }
 

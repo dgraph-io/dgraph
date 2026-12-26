@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/schema"
 	"github.com/dgraph-io/dgraph/v25/types"
@@ -614,4 +615,74 @@ func TestNeedsListTypeRebuild(t *testing.T) {
 	rebuild, err = rb.needsListTypeRebuild()
 	require.False(t, rebuild)
 	require.Error(t, err)
+}
+
+// A SET followed by a DEL of the same uid in one transaction, with Update() between the two mutations (as when
+// the transaction spans two /mutate calls), must leave nothing behind on a count-indexed list.
+func TestCountDeleteOwnSetAcrossMutations(t *testing.T) {
+	require.NoError(t, pstore.DropAll())
+	MemLayerInstance.clear()
+	require.NoError(t, schema.ParseBytes([]byte("testcountown: [uid] @count @reverse ."), 1))
+	attr := x.AttrInRootNamespace("testcountown")
+
+	startTs, commitTs := uint64(10), uint64(11)
+	txn := Oracle().RegisterStartTs(startTs)
+	for _, op := range []pb.DirectedEdge_Op{pb.DirectedEdge_SET, pb.DirectedEdge_DEL} {
+		l, err := txn.Get(x.DataKey(attr, 1))
+		require.NoError(t, err)
+		edge := &pb.DirectedEdge{ValueId: 23, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+		require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
+		txn.Update()
+	}
+	txn.UpdateCachedKeys(commitTs)
+	writer := NewTxnWriter(pstore)
+	require.NoError(t, txn.CommitToDisk(writer, commitTs))
+	require.NoError(t, writer.Flush())
+
+	for _, key := range [][]byte{x.DataKey(attr, 1), x.ReverseKey(attr, 23)} {
+		l, err := GetNoStore(key, 12)
+		require.NoError(t, err)
+		uids, err := l.Uids(ListOptions{ReadTs: 12})
+		require.NoError(t, err)
+		require.Empty(t, uids.Uids)
+	}
+}
+
+// Another request of the same transaction can finish, and call FillContext(), while a mutation holds a list it
+// is about to write to. That write must not be lost.
+func TestFillContextKeepsConcurrentMutation(t *testing.T) {
+	require.NoError(t, pstore.DropAll())
+	MemLayerInstance.clear()
+	require.NoError(t, schema.ParseBytes([]byte("testcountfill: [uid] @count @reverse ."), 1))
+	attr := x.AttrInRootNamespace("testcountfill")
+
+	startTs, commitTs := uint64(20), uint64(21)
+	txn := Oracle().RegisterStartTs(startTs)
+	get := func() *List {
+		l, err := txn.Get(x.DataKey(attr, 1))
+		require.NoError(t, err)
+		return l
+	}
+	apply := func(l *List, op pb.DirectedEdge_Op) {
+		edge := &pb.DirectedEdge{ValueId: 23, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+		require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
+	}
+
+	apply(get(), pb.DirectedEdge_SET)
+	txn.Update()
+
+	apply(get(), pb.DirectedEdge_DEL)
+	l := get()
+	txn.FillContext(&api.TxnContext{}, 1) // The first request's response.
+	apply(l, pb.DirectedEdge_SET)
+	txn.Update()
+
+	txn.UpdateCachedKeys(commitTs)
+	writer := NewTxnWriter(pstore)
+	require.NoError(t, txn.CommitToDisk(writer, commitTs))
+	require.NoError(t, writer.Flush())
+
+	stored, err := GetNoStore(x.DataKey(attr, 1), 22)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{23}, uids(stored, 22))
 }
