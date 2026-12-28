@@ -43,9 +43,13 @@ Each test creates temporary data and accounts, including a setup administrator. 
 interrupted run and start again. Keep raw logs private.
 
 To investigate a failure in a private, unrecorded terminal, change `inspect=()` to `inspect=(-it)`
-before running the command. A failed test then opens a shell in its container. Use
-`grep -a -C 3 FAIL /tmp/run.log` to find the failing check. Type `exit` to discard the log and
-return the original test status. Leave inspection off in CI and shared terminals.
+before running the command. A failed test then opens a shell in its container. Leave inspection off
+in CI and shared terminals.
+
+Go can report a timeout without printing `FAIL`. Run
+`grep -aE -C 3 'FAIL|panic:|timed out' /tmp/run.log` to find failed checks, panics and timeouts. If
+the cause is still unclear, read the full log with `more /tmp/run.log`. Type `exit` at the shell
+prompt to discard the log and return the original test status.
 
 ```sh
 (
