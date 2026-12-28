@@ -20,3 +20,17 @@ func TestBookstoreMutation(t *testing.T) {
 		"../internal/projection/projection.go", "TestDirectCalls",
 		"for _, id := range targets {", "for _, id := range targets[:min(1, len(targets))] {")
 }
+
+// TestDuplicateCallersMutation tests keeping repeated paths after DISTINCT.
+// The duplicate warning for a single caller must fail the coverage check.
+func TestDuplicateCallersMutation(t *testing.T) {
+	mutation.Check(t, "../../../dgraph/cmd/alpha/gql/bookstore", "../internal/guide/run.go",
+		"TestCallerCoverage", "if q.distinct {", "if q.distinct && false {")
+}
+
+// TestRecordedCoverageMutation tests ignoring the test inventory.
+// A warning for an already covered caller must fail the check.
+func TestRecordedCoverageMutation(t *testing.T) {
+	mutation.Check(t, "../../../dgraph/cmd/alpha/gql/bookstore", "../internal/guide/run.go",
+		"TestCallerCoverage", "q.exclude != nil", "false && q.exclude != nil")
+}

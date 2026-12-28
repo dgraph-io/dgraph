@@ -18,7 +18,7 @@ import (
 )
 
 func guideStatements() []string {
-	return slices.Concat(bookstore.Questions(), city.Questions(), europe.Questions())
+	return slices.Concat(bookstore.Guide().Questions(), city.Guide().Questions(), europe.Guide().Questions())
 }
 
 // TestFerryGuideStatements tests the inputs shared by both walkthroughs.

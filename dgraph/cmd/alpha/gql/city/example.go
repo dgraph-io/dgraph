@@ -32,11 +32,6 @@ _:Office <booked> _:Harbour .`,
 	}
 }
 
-// Questions returns the complete statements that both fixed mappings must reject.
-func Questions() []string {
-	return []string{firstTurn, crossingQuery, bikeRoutes, bridgeClosure}
-}
-
 // Which roads leave Home and how long do they take?
 const firstTurn = `MATCH (h:Place)-[r:ROAD]->(n:Place)
 WHERE h.place = 'Home'

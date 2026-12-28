@@ -34,11 +34,6 @@ _:Switzerland <booked> _:Schengen .`,
 	}
 }
 
-// Questions returns the complete statements that both fixed mappings must reject.
-func Questions() []string {
-	return []string{cashQuery, outsideQuery, shopQuery, basisQuery, clueQuery, euroCounts}
-}
-
 // Where should I bring other cash?
 const cashQuery = `MATCH (:Area {area: 'EU'})<-[:IN_AREA]-(c:Country)-[:IN_AREA]->(:Area {area: 'Schengen'}),
       (c)-[:USES]->(m:Currency)

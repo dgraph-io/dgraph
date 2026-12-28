@@ -34,11 +34,6 @@ _:applyCoupon <booked> _:calculateDiscount .`,
 	}
 }
 
-// Questions returns the complete statements that both fixed mappings must reject.
-func Questions() []string {
-	return []string{directCallers, discountPaths, cycleQuery, untestedCallers, changeQuery}
-}
-
 // Who calls the old discount function?
 const directCallers = `MATCH (f:CodeUnit)-[:CALLS]->(d:CodeUnit)
 WHERE d.fn = 'calculateDiscount'

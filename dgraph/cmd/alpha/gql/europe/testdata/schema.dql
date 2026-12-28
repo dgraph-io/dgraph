@@ -1,0 +1,6 @@
+country: string @index(exact) .
+area: string @index(exact) .
+code: string @index(exact) .
+member: [uid] @reverse .
+currency: uid @reverse .
+someShops: [uid] @reverse .
