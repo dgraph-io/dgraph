@@ -186,6 +186,9 @@ worker task. A partial answer could send a cyclist onto the closed bridge.
 
 ## Other checks for maintainers
 
+See [which GQL checks a change needs](../ci/gql/README.md) to preview the GitHub Actions selection,
+interpret a surviving mutation or reproduce a JUnit report with rootless Podman.
+
 In the same offline build environment, run
 `go test -count=1 -tags=gql_experiment ./worker ./gql ./dgraph/cmd/alpha/gql/...` without the
 isolation flag for the ordinary package tests and parser seeds. For mutation testing, set
