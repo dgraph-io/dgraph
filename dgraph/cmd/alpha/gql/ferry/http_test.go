@@ -7,7 +7,6 @@
 package ferry
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/audit"
+	"github.com/dgraph-io/dgraph/v25/dgraph/cmd/alpha/gql/internal/projection"
 	"github.com/dgraph-io/dgraph/v25/edgraph"
 	"github.com/dgraph-io/dgraph/v25/gql"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
@@ -31,9 +31,8 @@ import (
 
 const (
 	ferryBytes   = 4096
-	ferrySources = 1000
+	ferrySources = projection.MaxSources
 	ferryLinks   = 1000
-	ferryRows    = 1000
 	ferryTypes   = 4096
 )
 
@@ -66,10 +65,7 @@ func (s *ferrySnapshot) stage(name string) {
 	}
 }
 
-type ferryTable struct {
-	Columns []string    `json:"columns"`
-	Rows    [][1]string `json:"rows"`
-}
+type ferryTable = projection.Table
 
 func ferrySchema(ctx context.Context, ns uint64, m gql.Mapping) bool {
 	if m.Selection() == "" {
@@ -84,42 +80,8 @@ func ferrySchema(ctx context.Context, ns uint64, m gql.Mapping) bool {
 		links.ValueType == pb.Posting_UID && links.List && !links.NoConflict && links.Directive == pb.SchemaUpdate_NONE
 }
 
-// Verify each parent with its own children before dropping the parent.
-// Neither absent fields nor duplicate roots can stand in for a missing pair.
 func (s *ferrySnapshot) project(ctx context.Context, data []byte, stmt ferryStatement) *ferryTable {
-	var result struct {
-		Passengers []struct {
-			UID    string
-			Booked []struct{ UID string }
-		}
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields()
-	if !json.Valid(data) || d.Decode(&result) != nil || result.Passengers == nil ||
-		len(result.Passengers) != len(s.manifest) || len(result.Passengers) > ferrySources {
-		return nil
-	}
-	table := &ferryTable{Columns: []string{stmt.target}, Rows: make([][1]string, 0)}
-	seen := make(map[string]bool)
-	for _, p := range result.Passengers {
-		want, ok := s.manifest[p.UID]
-		if !ok || seen[p.UID] || len(p.Booked) != len(want) || ctx.Err() != nil {
-			return nil
-		}
-		seen[p.UID] = true
-		var targets []string
-		for _, child := range p.Booked {
-			targets = append(targets, child.UID)
-		}
-		slices.Sort(targets)
-		if !slices.Equal(targets, want) || len(table.Rows)+len(targets) > ferryRows {
-			return nil
-		}
-		for _, id := range targets {
-			table.Rows = append(table.Rows, [1]string{id})
-		}
-	}
-	return table
+	return projection.FromDQL(ctx, data, stmt.target, s.manifest)
 }
 
 func ferryIdentity(ctx context.Context, r *http.Request) (context.Context, string, uint64) {

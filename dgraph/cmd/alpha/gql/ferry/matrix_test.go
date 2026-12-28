@@ -20,6 +20,10 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/dgraph-io/dgo/v250/protos/api"
+	"github.com/dgraph-io/dgraph/v25/dgraph/cmd/alpha/gql/bookstore"
+	"github.com/dgraph-io/dgraph/v25/dgraph/cmd/alpha/gql/city"
+	"github.com/dgraph-io/dgraph/v25/dgraph/cmd/alpha/gql/europe"
+	"github.com/dgraph-io/dgraph/v25/dgraph/cmd/alpha/gql/internal/fixture"
 	"github.com/dgraph-io/dgraph/v25/dgraphapi"
 	"github.com/dgraph-io/dgraph/v25/worker"
 )
@@ -93,23 +97,27 @@ _:X <dgraph.type> "Sailing" .
 _:X <booked> _:X .`
 
 	type bookings map[string][]string
-	for _, tc := range []struct {
-		name, graph string
-		pairs       bookings
-		rows        []string
-	}{
-		{"empty", nodes, bookings{"Jo": nil, "Sam": nil}, nil},
-		{"one", nodes + jo2, bookings{"Jo": {"F2"}, "Sam": nil}, []string{"F2"}},
-		{"shared", nodes + jo2 + sam2, bookings{"Jo": {"F2"}, "Sam": {"F2"}}, []string{"F2", "F2"}},
-		{"different", nodes + jo1 + sam2, bookings{"Jo": {"F1"}, "Sam": {"F2"}}, []string{"F1", "F2"}},
-		{"both", nodes + jo1 + jo2, bookings{"Jo": {"F1", "F2"}, "Sam": nil}, []string{"F1", "F2"}},
-		{"mixed", nodes + jo1 + jo2 + sam2 + extra,
-			bookings{"Jo": {"F1", "F2"}, "Sam": {"F2"}, "Lee": nil}, []string{"F1", "F2", "F2"}},
-		{"reverse only", nodes + "_:F2 <booked> _:Jo .", bookings{"Jo": nil, "Sam": nil}, nil},
-		{"self", self, bookings{"X": {"X"}}, []string{"X"}},
+	for _, tc := range []fixture.Graph{
+		{Name: "empty", NQuads: nodes,
+			Pairs: bookings{"Jo": nil, "Sam": nil}, Rows: nil},
+		{Name: "one", NQuads: nodes + jo2,
+			Pairs: bookings{"Jo": {"F2"}, "Sam": nil}, Rows: []string{"F2"}},
+		{Name: "shared", NQuads: nodes + jo2 + sam2,
+			Pairs: bookings{"Jo": {"F2"}, "Sam": {"F2"}}, Rows: []string{"F2", "F2"}},
+		{Name: "different", NQuads: nodes + jo1 + sam2,
+			Pairs: bookings{"Jo": {"F1"}, "Sam": {"F2"}}, Rows: []string{"F1", "F2"}},
+		{Name: "both", NQuads: nodes + jo1 + jo2,
+			Pairs: bookings{"Jo": {"F1", "F2"}, "Sam": nil}, Rows: []string{"F1", "F2"}},
+		{Name: "mixed", NQuads: nodes + jo1 + jo2 + sam2 + extra,
+			Pairs: bookings{"Jo": {"F1", "F2"}, "Sam": {"F2"}, "Lee": nil}, Rows: []string{"F1", "F2", "F2"}},
+		{Name: "reverse only", NQuads: nodes + "_:F2 <booked> _:Jo .",
+			Pairs: bookings{"Jo": nil, "Sam": nil}, Rows: nil},
+		{Name: "self", NQuads: self,
+			Pairs: bookings{"X": {"X"}}, Rows: []string{"X"}},
+		city.Roads(), europe.Memberships(), bookstore.Calls(),
 	} {
 		for _, order := range []string{"original", "reversed"} {
-			ok := t.Run(tc.name+"/"+order, func(t *testing.T) {
+			ok := t.Run(tc.Name+"/"+order, func(t *testing.T) {
 				defer active.Store(nil)
 				ns, err := root.AddNamespace()
 				require.NoError(t, err)
@@ -117,7 +125,7 @@ _:X <booked> _:X .`
 				admin := httpUser(t, dgraphapi.DefaultUser, dgraphapi.DefaultPassword, ns)
 				desk := clerk(t, admin, ns, "desk", "dgraph.type", "booked")
 				denied := []string{clerk(t, admin, ns, "no-uid", "dgraph.type", "booked")}
-				if tc.name == "empty" {
+				if tc.Name == "empty" {
 					denied = append(denied, clerk(t, admin, ns, "visitor", "dgraph.type"), clerk(t, admin, ns, "blind", "booked"))
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
@@ -125,7 +133,7 @@ _:X <booked> _:X .`
 				ctx = metadata.AppendToOutgoingContext(ctx, "accessJwt", admin.AccessJwt)
 				_, err = db.Alter(ctx, &api.Operation{Schema: "booked: [uid] .\nnote: string ."})
 				require.NoError(t, err)
-				lines := strings.Split(strings.TrimSpace(tc.graph), "\n")
+				lines := strings.Split(strings.TrimSpace(tc.NQuads), "\n")
 				if order == "reversed" {
 					slices.Reverse(lines)
 					lines = append(lines, `_:Clock <note> "Open" .`)
@@ -139,7 +147,7 @@ _:X <booked> _:X .`
 					names[uid] = name
 				}
 				want := make(map[string][]string)
-				for passenger, trips := range tc.pairs {
+				for passenger, trips := range tc.Pairs {
 					id := write.Uids[passenger]
 					require.NotEmpty(t, id)
 					want[id] = nil
@@ -162,7 +170,7 @@ _:X <booked> _:X .`
 				for _, id := range refs {
 					got = append(got, names[id])
 				}
-				require.ElementsMatch(t, tc.rows, got)
+				require.ElementsMatch(t, tc.Rows, got)
 				for _, peer := range denied {
 					problem := postFerry(t, peer, deskQuery, 403)
 					require.True(t, bytes.Equal(bytes.TrimSpace(problem), []byte(`{"error":"access"}`)))

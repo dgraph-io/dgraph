@@ -29,6 +29,21 @@ import (
 	"github.com/dgraph-io/dgraph/v25/x"
 )
 
+func checkFixedRejection(t *testing.T, query string, problem *ferryError) {
+	t.Helper()
+	require.NotNil(t, problem)
+	switch {
+	case strings.HasPrefix(query, "MATCH p ="):
+		// The fixed read expects an opening parenthesis before any binding.
+		require.Equal(t, ferryError{Category: "syntax", Line: 1, Column: 7}, *problem)
+	case strings.HasPrefix(query, "MATCH (:"):
+		// An anonymous node has no source variable before the colon.
+		require.Equal(t, ferryError{Category: "syntax", Line: 1, Column: 8}, *problem)
+	default:
+		require.Equal(t, "unsupported", problem.Category)
+	}
+}
+
 const streetQuery = "MATCH (a:Address)-[:ON_STREET]->(s:Street) RETURN s"
 
 type walkthrough struct {
@@ -83,13 +98,12 @@ func TestFerryMappings(t *testing.T) {
 		stmt, problem := parseFerry(w.renamed, w.mapping)
 		require.Nil(t, problem)
 		require.Equal(t, "item", stmt.target)
-		for _, bad := range []string{w.unsupported,
+		for _, bad := range append(guideStatements(), w.unsupported,
 			strings.Replace(w.statement, w.mapping.Source, w.other.Source, 1),
 			strings.Replace(w.statement, w.mapping.Relationship, w.other.Relationship, 1),
-			strings.Replace(w.statement, w.mapping.Target, w.other.Target, 1)} {
+			strings.Replace(w.statement, w.mapping.Target, w.other.Target, 1)) {
 			_, problem := parseFerry(bad, w.mapping)
-			require.NotNil(t, problem)
-			require.Equal(t, "unsupported", problem.Category)
+			checkFixedRejection(t, bad, problem)
 		}
 		query := inventoryQuery(w.mapping)
 		require.Contains(t, query, "has("+w.mapping.Predicate+")")
@@ -131,8 +145,13 @@ func (w walkthrough) checkReaders(t *testing.T, s *ferrySnapshot, tokens map[str
 	require.NoError(t, json.Unmarshal(postFerry(t, tokens["desk"], w.unsupported, 400), &problem))
 	require.Equal(t, "unsupported", problem.Category)
 	require.Positive(t, problem.Column)
+	for _, query := range guideStatements() {
+		var denied ferryError
+		require.NoError(t, json.Unmarshal(postFerry(t, tokens["desk"], query, 400), &denied))
+		checkFixedRejection(t, query, &denied)
+	}
 	require.Equal(t, start, tasks.Load(), "denied or unsupported read reached the worker")
-	markers := []string{w.statement, w.renamed, w.unsupported, "passengers(func:"}
+	markers := append(guideStatements(), w.statement, w.renamed, w.unsupported, "passengers(func:")
 	for _, id := range ids {
 		markers = append(markers, id)
 	}
@@ -264,7 +283,7 @@ func runFerryWalkthrough(t *testing.T, example string) func() {
 			counts[e]++
 		}
 		want := map[ferryEvent]int{
-			{User: "desk", Status: "OK"}: 4, {User: "desk", Status: "Bad Request"}: 2,
+			{User: "desk", Status: "OK"}: 4, {User: "desk", Status: "Bad Request"}: 2 * (1 + len(guideStatements())),
 			{User: "desk", Status: "Request Timeout"}:     5,
 			{User: "desk", Status: "Service Unavailable"}: 1,
 		}
