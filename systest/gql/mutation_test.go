@@ -29,6 +29,8 @@ func TestGQLMutations(t *testing.T) {
 	faults := []fault{
 		{"ignore the final fixture commit", ferry + "setup_test.go", "TestFerrySetupCancellation",
 			"WaitForTs(ctx, commit)", "WaitForTs(ctx, 0)"},
+		{"count bookings in the street inventory", ferry + "setup_test.go", "TestFerryMappings",
+			"m.Predicate, m.Predicate, m.Selection()", `"booked", m.Predicate, m.Selection()`},
 		{"unbound return", ferry + "syntax_test.go", "TestParseFerryDiagnostics",
 			"got != stmt.target", "false"},
 		{"wrong passenger", ferry + "http_test.go", "TestFerryProjection",
