@@ -31,3 +31,11 @@ func TestGQLMutations(t *testing.T) {
 		})
 	}
 }
+
+// TestGuideBudgetMutation tests removing the traversal budget.
+// A rider should never have to wait for every possible detour to be
+// ruled out. An unchecked search must fail the time-independent limit test.
+func TestGuideBudgetMutation(t *testing.T) {
+	mutation.Check(t, "../../dgraph/cmd/alpha/gql/internal/guide", "run.go",
+		"TestGuideBounds", "e.remaining < 0", "false")
+}
