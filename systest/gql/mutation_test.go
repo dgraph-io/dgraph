@@ -25,7 +25,18 @@ type fault struct {
 // fault could print the wrong ticket or reveal a booking to an unauthorized reader.
 // Each test must pass first, then fail by name with one temporary source replacement.
 func TestGQLMutations(t *testing.T) {
+	const ferry = "../../dgraph/cmd/alpha/gql/ferry/"
 	faults := []fault{
+		{"ignore the final fixture commit", ferry + "setup_test.go", "TestFerrySetupCancellation",
+			"WaitForTs(ctx, commit)", "WaitForTs(ctx, 0)"},
+		{"unbound return", ferry + "syntax_test.go", "TestParseFerryDiagnostics",
+			"got != stmt.target", "false"},
+		{"wrong passenger", ferry + "http_test.go", "TestFerryProjection",
+			"!slices.Equal(targets, want)", "false"},
+		{"assume the default tenant", ferry + "observe_test.go", "TestFerryAttribution",
+			"e.Namespace != nil &&", ""},
+		{"ignore an extra identifier", ferry + "matrix_test.go", "TestFerryColumn",
+			"len(row) != 1", "len(row) < 1"},
 		{"allow a stale snapshot", "../../gql/task.go", "TestReadScope",
 			"q.ReadTs == r.ts", "true"},
 		{"accept another local predicate", "../../gql/task.go", "TestReadScope",
