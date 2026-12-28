@@ -1,0 +1,55 @@
+{
+  set {
+    _:eu <area> "EU" .
+    _:schengen <area> "Schengen" .
+    _:zone <area> "Euro area" .
+
+    _:eur <code> "EUR" .
+    _:chf <code> "CHF" .
+    _:dkk <code> "DKK" .
+    _:nok <code> "NOK" .
+    _:pln <code> "PLN" .
+
+    _:ad <country> "Andorra" .
+    _:ad <currency> _:eur (basis="Monetary agreement") .
+
+    _:dk <country> "Denmark" .
+    _:dk <member> _:eu .
+    _:dk <member> _:schengen .
+    _:dk <currency> _:dkk .
+
+    _:fr <country> "France" .
+    _:fr <member> _:eu .
+    _:fr <member> _:schengen .
+    _:fr <member> _:zone .
+    _:fr <currency> _:eur .
+
+    _:de <country> "Germany" .
+    _:de <member> _:eu .
+    _:de <member> _:schengen .
+    _:de <member> _:zone .
+    _:de <currency> _:eur .
+
+    _:ie <country> "Ireland" .
+    _:ie <member> _:eu .
+    _:ie <member> _:zone .
+    _:ie <currency> _:eur .
+
+    _:me <country> "Montenegro" .
+    _:me <currency> _:eur (basis="De facto use") .
+
+    _:no <country> "Norway" .
+    _:no <member> _:schengen .
+    _:no <currency> _:nok .
+
+    _:pl <country> "Poland" .
+    _:pl <member> _:eu .
+    _:pl <member> _:schengen .
+    _:pl <currency> _:pln .
+
+    _:ch <country> "Switzerland" .
+    _:ch <member> _:schengen .
+    _:ch <currency> _:chf .
+    _:ch <someShops> _:eur (change="CHF") .
+  }
+}

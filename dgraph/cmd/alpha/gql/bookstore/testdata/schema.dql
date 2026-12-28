@@ -1,0 +1,16 @@
+fn: string @index(exact) .
+file: string .
+pkg: string .
+developer: string .
+revision: string @index(exact) .
+testName: string .
+endpoint: string @index(exact) .
+version: string .
+definedIn: uid @reverse .
+partOf: uid .
+calls: [uid] @reverse .
+entry: uid @reverse .
+author: uid @reverse .
+changed: [uid] @reverse .
+includes: [uid] @reverse .
+covers: [uid] @reverse .

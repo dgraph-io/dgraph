@@ -966,6 +966,9 @@ func shouldAllowAcls(ns uint64) bool {
 // unauthorized predicates from query.
 // At this stage, namespace is not attached in the predicates.
 func authorizeQuery(ctx context.Context, parsedReq *dql.Result, graphql bool) error {
+	if fixed, err := authorizeGQLRead(ctx); fixed {
+		return err
+	}
 	if worker.Config.AclSecretKey == nil {
 		// the user has not turned on the acl feature
 		return nil

@@ -1,0 +1,141 @@
+name: GQL developer checks
+
+on:
+  pull_request:
+    branches: [main, release/**]
+    paths:
+      - .github/workflows/ci-dgraph-gql.yml
+      - gql/**/*.go
+      - dgraph/cmd/alpha/gql/**
+      - systest/gql/**/*.go
+      - ci/gql/**
+      - audit/gql.go
+      - edgraph/gql*.go
+      - edgraph/access.go
+      - edgraph/server.go
+      - worker/gql*.go
+      - worker/task.go
+  push:
+    branches: [feat/gql*, main, release/**]
+    paths:
+      - .github/workflows/ci-dgraph-gql.yml
+      - gql/**/*.go
+      - dgraph/cmd/alpha/gql/**
+      - systest/gql/**/*.go
+      - ci/gql/**
+      - audit/gql.go
+      - edgraph/gql*.go
+      - edgraph/access.go
+      - edgraph/server.go
+      - worker/gql*.go
+      - worker/task.go
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select:
+    name: Select GQL checks from the diff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      active: ${{ steps.plan.outputs.active }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+
+      - name: Include both sides of renames and all commits in the push
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eo pipefail
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --name-only -z --no-renames "$BASE" HEAD |
+              bash ci/gql/run.sh --plan >> "$GITHUB_OUTPUT"
+          else
+            bash ci/gql/run.sh --plan --all >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Explain selection
+        env:
+          SUMMARY: ${{ steps.plan.outputs.summary }}
+        run: printf '%s\n' "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+
+  # The existing trunk.yml already checks all pull requests into main.
+  trunk:
+    name: Trunk Code Quality (GQL)
+    if: github.event_name != 'pull_request' || github.base_ref != 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Run the repository's Trunk checks on changed GQL files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash ci/gql/run.sh --trunk "$BASE"
+
+  gql:
+    needs: select
+    if: needs.select.outputs.active == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    name: GQL ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the proposed change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run selected tests in rootless Podman
+        env:
+          GQL_SUITES: ${{ matrix.suites }}
+        run: bash ci/gql/run.sh "$RUNNER_TEMP/gql-results"
+
+      - name: Explain what failed and who could be affected
+        if: ${{ !cancelled() }}
+        run: |
+          echo '## GQL checks' >> "$GITHUB_STEP_SUMMARY"
+          report="$RUNNER_TEMP/gql-results/summary.md"
+          if [[ -s "$report" ]]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No results. Check module verification, reporter tests and the build.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Keep JUnit reports even after test failures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gql-junit-${{ matrix.group }}
+          path: ${{ runner.temp }}/gql-results/*.xml
+          if-no-files-found: error
+          retention-days: 14
+
+      # Follow the core workflow's Trunk integration on trusted upstream pushes.
+      - name: Send GQL results to Dgraph's Trunk Analytics
+        if: >-
+          ${{ !cancelled() && github.repository == 'dgraph-io/dgraph' && github.event_name == 'push'
+          && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        uses: trunk-io/analytics-uploader@9886de74a788c450c793109577a4d97bfb3e799f # v2.1.8
+        with:
+          junit-paths: ${{ runner.temp }}/gql-results/*.xml
+          org-slug: dgraph-io
+          token: ${{ secrets.TRUNK_TOKEN }}

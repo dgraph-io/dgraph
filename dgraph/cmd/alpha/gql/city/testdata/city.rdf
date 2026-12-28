@@ -1,0 +1,161 @@
+{
+  set {
+    _:Home <place> "Home" .
+    _:Station <place> "Station" .
+    _:Park <place> "Park" .
+    _:School <place> "School" .
+    _:Museum <place> "Museum" .
+    _:Office <place> "Office" .
+    _:Harbour <place> "Harbour" .
+    _:Market <place> "Market" .
+    _:Cafe <place> "Cafe" .
+    _:Square <place> "Square" .
+    _:Library <place> "Library" .
+    _:Hospital <place> "Hospital" .
+    _:Island <place> "Island" .
+    _:Pier <place> "Pier" .
+    _:Orchard <place> "Orchard" .
+    _:Pond <place> "Pond" .
+    _:Pavilion <place> "Pavilion" .
+    _:Playground <place> "Playground" .
+    _:Pool <place> "Pool" .
+    _:Greenhouse <place> "Greenhouse" .
+    _:Fountain <place> "Fountain" .
+    _:Zoo <place> "Zoo" .
+    _:Stadium <place> "Stadium" .
+    _:Gallery <place> "Gallery" .
+    _:Theatre <place> "Theatre" .
+    _:Arcade <place> "Arcade" .
+    _:Palace <place> "Palace" .
+    _:Cathedral <place> "Cathedral" .
+    _:ChoirSchool <place> "ChoirSchool" .
+    _:Tower <place> "Tower" .
+    _:Archives <place> "Archives" .
+    _:Conservatory <place> "Conservatory" .
+    _:Bakery <place> "Bakery" .
+    _:Books <place> "Books" .
+    _:Pharmacy <place> "Pharmacy" .
+    _:Cinema <place> "Cinema" .
+    _:Florist <place> "Florist" .
+    _:Deli <place> "Deli" .
+    _:Tailor <place> "Tailor" .
+    _:Hotel <place> "Hotel" .
+    _:Bank <place> "Bank" .
+    _:Clinic <place> "Clinic" .
+    _:Chapel <place> "Chapel" .
+    _:Labs <place> "Labs" .
+    _:Nursery <place> "Nursery" .
+    _:Campus <place> "Campus" .
+    _:Dorms <place> "Dorms" .
+    _:Gym <place> "Gym" .
+    _:Garden <place> "Garden" .
+    _:Tram <place> "Tram" .
+
+    _:Home <road> _:Station (minutes=2, metres=300, bike=true) .
+    _:Home <road> _:Park (minutes=1, metres=200, bike=true) .
+    _:Home <road> _:School (minutes=3, metres=350, bike=true) .
+    _:Station <road> _:Museum (minutes=2, metres=400, bike=true, crossing="A") .
+    _:Museum <road> _:Office (minutes=4, metres=200, bike=true) .
+    _:Station <road> _:Harbour (minutes=1, metres=900, bike=false, crossing="Tunnel") .
+    _:Park <road> _:Market (minutes=1, metres=200, bike=true) .
+    _:Park <road> _:Cafe (minutes=2, metres=250, bike=true) .
+    _:Cafe <road> _:Market (minutes=1, metres=100, bike=true) .
+    _:Market <road> _:Square (minutes=2, metres=600, bike=true, crossing="B") .
+    _:Square <road> _:Office (minutes=2, metres=400, bike=true) .
+    _:School <road> _:Library (minutes=1, metres=200, bike=true) .
+    _:Library <road> _:Hospital (minutes=4, metres=500, bike=true, crossing="C") .
+    _:Hospital <road> _:Harbour (minutes=1, metres=150, bike=true) .
+    _:Harbour <road> _:Office (minutes=2, metres=200, bike=true) .
+    _:Office <road> _:Harbour (minutes=2, metres=200, bike=true) .
+    _:Harbour <road> _:Hospital (minutes=1, metres=150, bike=true) .
+    _:Hospital <road> _:Library (minutes=4, metres=500, bike=true, crossing="C") .
+    _:Library <road> _:School (minutes=1, metres=200, bike=true) .
+    _:School <road> _:Home (minutes=3, metres=350, bike=true) .
+    _:Harbour <road> _:Pier (minutes=1, metres=30, bike=true) .
+    _:Pier <road> _:Harbour (minutes=1, metres=30, bike=true) .
+
+    _:Park <road> _:Orchard (minutes=1, metres=100, bike=true) .
+    _:Orchard <road> _:Park (minutes=1, metres=100, bike=true) .
+    _:Orchard <road> _:Pond (minutes=2, metres=200, bike=true) .
+    _:Pond <road> _:Orchard (minutes=2, metres=200, bike=true) .
+    _:Pond <road> _:Pavilion (minutes=3, metres=300, bike=true) .
+    _:Pavilion <road> _:Pond (minutes=3, metres=300, bike=true) .
+    _:Pavilion <road> _:Playground (minutes=1, metres=100, bike=true) .
+    _:Playground <road> _:Pavilion (minutes=1, metres=100, bike=true) .
+    _:Playground <road> _:Pool (minutes=2, metres=200, bike=true) .
+    _:Pool <road> _:Playground (minutes=2, metres=200, bike=true) .
+    _:Pool <road> _:Greenhouse (minutes=3, metres=300, bike=true) .
+    _:Greenhouse <road> _:Pool (minutes=3, metres=300, bike=true) .
+    _:Greenhouse <road> _:Fountain (minutes=1, metres=100, bike=true) .
+    _:Fountain <road> _:Greenhouse (minutes=1, metres=100, bike=true) .
+    _:Fountain <road> _:Zoo (minutes=2, metres=200, bike=true) .
+    _:Zoo <road> _:Fountain (minutes=2, metres=200, bike=true) .
+    _:Zoo <road> _:Stadium (minutes=3, metres=300, bike=true) .
+    _:Stadium <road> _:Zoo (minutes=3, metres=300, bike=true) .
+    _:Stadium <road> _:Park (minutes=1, metres=100, bike=true) .
+    _:Park <road> _:Stadium (minutes=1, metres=100, bike=true) .
+
+    _:Museum <road> _:Gallery (minutes=1, metres=100, bike=true) .
+    _:Gallery <road> _:Museum (minutes=1, metres=100, bike=true) .
+    _:Gallery <road> _:Theatre (minutes=2, metres=200, bike=true) .
+    _:Theatre <road> _:Gallery (minutes=2, metres=200, bike=true) .
+    _:Theatre <road> _:Arcade (minutes=3, metres=300, bike=true) .
+    _:Arcade <road> _:Theatre (minutes=3, metres=300, bike=true) .
+    _:Arcade <road> _:Palace (minutes=1, metres=100, bike=true) .
+    _:Palace <road> _:Arcade (minutes=1, metres=100, bike=true) .
+    _:Palace <road> _:Cathedral (minutes=2, metres=200, bike=true) .
+    _:Cathedral <road> _:Palace (minutes=2, metres=200, bike=true) .
+    _:Cathedral <road> _:ChoirSchool (minutes=3, metres=300, bike=true) .
+    _:ChoirSchool <road> _:Cathedral (minutes=3, metres=300, bike=true) .
+    _:ChoirSchool <road> _:Tower (minutes=1, metres=100, bike=true) .
+    _:Tower <road> _:ChoirSchool (minutes=1, metres=100, bike=true) .
+    _:Tower <road> _:Archives (minutes=2, metres=200, bike=true) .
+    _:Archives <road> _:Tower (minutes=2, metres=200, bike=true) .
+    _:Archives <road> _:Conservatory (minutes=3, metres=300, bike=true) .
+    _:Conservatory <road> _:Archives (minutes=3, metres=300, bike=true) .
+    _:Conservatory <road> _:Museum (minutes=1, metres=100, bike=true) .
+    _:Museum <road> _:Conservatory (minutes=1, metres=100, bike=true) .
+
+    _:Square <road> _:Bakery (minutes=1, metres=100, bike=true) .
+    _:Bakery <road> _:Square (minutes=1, metres=100, bike=true) .
+    _:Bakery <road> _:Books (minutes=2, metres=200, bike=true) .
+    _:Books <road> _:Bakery (minutes=2, metres=200, bike=true) .
+    _:Books <road> _:Pharmacy (minutes=3, metres=300, bike=true) .
+    _:Pharmacy <road> _:Books (minutes=3, metres=300, bike=true) .
+    _:Pharmacy <road> _:Cinema (minutes=1, metres=100, bike=true) .
+    _:Cinema <road> _:Pharmacy (minutes=1, metres=100, bike=true) .
+    _:Cinema <road> _:Florist (minutes=2, metres=200, bike=true) .
+    _:Florist <road> _:Cinema (minutes=2, metres=200, bike=true) .
+    _:Florist <road> _:Deli (minutes=3, metres=300, bike=true) .
+    _:Deli <road> _:Florist (minutes=3, metres=300, bike=true) .
+    _:Deli <road> _:Tailor (minutes=1, metres=100, bike=true) .
+    _:Tailor <road> _:Deli (minutes=1, metres=100, bike=true) .
+    _:Tailor <road> _:Hotel (minutes=2, metres=200, bike=true) .
+    _:Hotel <road> _:Tailor (minutes=2, metres=200, bike=true) .
+    _:Hotel <road> _:Bank (minutes=3, metres=300, bike=true) .
+    _:Bank <road> _:Hotel (minutes=3, metres=300, bike=true) .
+    _:Bank <road> _:Square (minutes=1, metres=100, bike=true) .
+    _:Square <road> _:Bank (minutes=1, metres=100, bike=true) .
+
+    _:Hospital <road> _:Clinic (minutes=1, metres=100, bike=true) .
+    _:Clinic <road> _:Hospital (minutes=1, metres=100, bike=true) .
+    _:Clinic <road> _:Chapel (minutes=2, metres=200, bike=true) .
+    _:Chapel <road> _:Clinic (minutes=2, metres=200, bike=true) .
+    _:Chapel <road> _:Labs (minutes=3, metres=300, bike=true) .
+    _:Labs <road> _:Chapel (minutes=3, metres=300, bike=true) .
+    _:Labs <road> _:Nursery (minutes=1, metres=100, bike=true) .
+    _:Nursery <road> _:Labs (minutes=1, metres=100, bike=true) .
+    _:Nursery <road> _:Campus (minutes=2, metres=200, bike=true) .
+    _:Campus <road> _:Nursery (minutes=2, metres=200, bike=true) .
+    _:Campus <road> _:Dorms (minutes=3, metres=300, bike=true) .
+    _:Dorms <road> _:Campus (minutes=3, metres=300, bike=true) .
+    _:Dorms <road> _:Gym (minutes=1, metres=100, bike=true) .
+    _:Gym <road> _:Dorms (minutes=1, metres=100, bike=true) .
+    _:Gym <road> _:Garden (minutes=2, metres=200, bike=true) .
+    _:Garden <road> _:Gym (minutes=2, metres=200, bike=true) .
+    _:Garden <road> _:Tram (minutes=3, metres=300, bike=true) .
+    _:Tram <road> _:Garden (minutes=3, metres=300, bike=true) .
+    _:Tram <road> _:Hospital (minutes=1, metres=100, bike=true) .
+    _:Hospital <road> _:Tram (minutes=1, metres=100, bike=true) .
+  }
+}

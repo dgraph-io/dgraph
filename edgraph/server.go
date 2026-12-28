@@ -1471,7 +1471,8 @@ func (s *Server) doQuery(ctx context.Context, req *Request) (resp *api.Response,
 		annotateNamespace(span, ns)
 	}
 
-	if bool(glog.V(3)) || worker.LogDQLRequestEnabled() {
+	fixedGQL := isGQLRead(ctx)
+	if !fixedGQL && (bool(glog.V(3)) || worker.LogDQLRequestEnabled()) {
 		traceID := ""
 		if span.SpanContext().IsValid() {
 			traceID = fmt.Sprintf(" [trace_id=%s]", span.SpanContext().TraceID().String())
@@ -1493,7 +1494,7 @@ func (s *Server) doQuery(ctx context.Context, req *Request) (resp *api.Response,
 		ostats.Record(ctx, measurements...)
 
 		// Log slow queries with structured fields for observability
-		if x.WorkerConfig.SlowQueryLogThreshold > 0 {
+		if !fixedGQL && x.WorkerConfig.SlowQueryLogThreshold > 0 {
 			x.LogSlowOperation(ctx, "query", "dql", req.req.Query, &x.SlowOperationLatency{
 				Start:      l.Start,
 				Parsing:    l.Parsing,
@@ -1514,8 +1515,10 @@ func (s *Server) doQuery(ctx context.Context, req *Request) (resp *api.Response,
 		return nil, errors.Errorf("empty request")
 	}
 
-	span.AddEvent("Request received",
-		trace.WithAttributes(attribute.String("Query", req.req.Query)))
+	if !fixedGQL {
+		span.AddEvent("Request received",
+			trace.WithAttributes(attribute.String("Query", req.req.Query)))
+	}
 	if isQuery {
 		ostats.Record(ctx, x.PendingQueries.M(1), x.NumQueries.M(1))
 		defer func() {
@@ -1677,13 +1680,14 @@ func processQuery(ctx context.Context, qc *queryContext) (*api.Response, error) 
 	// Core processing happens here.
 	er, err := qr.Process(ctx)
 
-	if bool(glog.V(3)) || worker.LogDQLRequestEnabled() {
+	fixedGQL := isGQLRead(ctx)
+	if !fixedGQL && (bool(glog.V(3)) || worker.LogDQLRequestEnabled()) {
 		glog.Infof("Finished a query that started at: %+v",
 			qr.Latency.Start.Format(time.RFC3339))
 	}
 
 	if err != nil {
-		if bool(glog.V(3)) {
+		if !fixedGQL && bool(glog.V(3)) {
 			glog.Infof("Error processing query: %+v\n", err.Error())
 		}
 		return resp, errors.Wrap(err, "")
@@ -1718,8 +1722,10 @@ func processQuery(ctx context.Context, qc *queryContext) (*api.Response, error) 
 	if err != nil && (qc.gqlField == nil || !x.IsGqlErrorList(err)) {
 		return resp, err
 	}
-	qc.span.AddEvent("Response",
-		trace.WithAttributes(attribute.String("response", string(resp.Json))))
+	if !fixedGQL {
+		qc.span.AddEvent("Response",
+			trace.WithAttributes(attribute.String("response", string(resp.Json))))
+	}
 
 	// varToUID contains a map of variable name to the uids corresponding to it.
 	// It is used later for constructing set and delete mutations by replacing
