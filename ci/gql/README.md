@@ -14,16 +14,16 @@ selected suite. Only jobs with work produce an artifact. GitHub keeps these repo
 | Result                        | How to investigate                                                                                                                                                           |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Failed                        | Find the named Go test. For a mutation, check that the original test passed and the modified code compiled before treating the result as a problem with the assertion.       |
-| Mutation survived             | The named test also passed with a deliberate fault. For example, `TestBridgeAccessMutation` removes the road filter. Check that the ride test actually rejects the shortcut. |
+| Mutation survived             | The mutation test failed. For example, `TestBridgeAccessMutation` fails if `TestBridgeDetour` still passes after the road filter that blocks forbidden shortcuts is removed. |
 | Skipped, missing or duplicate | The run did not establish one result for the named case. Check the build, isolation flag and test selection.                                                                 |
 | Unregistered                  | A selected package ran a test without a matching explanation. Add the user scenario to [cases.go](cases.go).                                                                 |
 | Process failed                | Check setup and teardown. A failed Go process still fails CI when every listed assertion passed.                                                                             |
 
-The reports contain reviewed descriptions and outcomes. Raw test logs can contain credentials and
-stay inside the test container. For details, rerun the named test using the
-[unit and mutation commands](../../gql/README.md#other-checks-for-maintainers) or the
-[live walkthrough](../../gql/README.md#run-the-examples). Inspect the failure output inside the
-local container before it exits. The walkthrough discards its private log on exit.
+Raw logs can contain credentials. CI publishes only reviewed descriptions and outcomes. Rerun
+[unit and mutation tests](../../gql/README.md#other-checks-for-maintainers) privately. For a failed
+[live walkthrough](../../gql/README.md#run-the-examples), set `inspect=(-it)` in the local command
+to inspect `/tmp/run.log` inside the container. Type `exit` to discard the log and return the test’s
+failure status. Never attach raw logs to a report.
 
 ## How selection works
 
@@ -47,6 +47,18 @@ checks changed GQL files using the repository’s lint settings and fails on new
 jobs explicitly enable the experimental build tags. Pull requests into `main` already get the
 repository’s Trunk check. Only a push to upstream Dgraph’s `main` can send JUnit results to Trunk
 Analytics. An upload failure does not change the test verdict.
+
+## Lint the experimental packages
+
+If you see `build constraints exclude all Go files` for the city package, the linter could not
+inspect the route tests. In a development container with the Go modules and the
+[pinned linter](../../.trunk/trunk.yaml), run this from the repository root to include the
+experimental packages.
+
+```sh
+golangci-lint run --config .trunk/configs/.golangci.json --build-tags=gql_experiment \
+  ./gql/... ./dgraph/cmd/alpha/gql/... ./systest/gql/...
+```
 
 ## Reproduce a selection locally
 

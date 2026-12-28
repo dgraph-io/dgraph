@@ -42,9 +42,19 @@ The build and tests run offline. Never publish ports, attach a database or use r
 Each test creates temporary data and accounts, including a setup administrator. Discard an
 interrupted run and start again. Keep raw logs private.
 
+To investigate a failure in a private, unrecorded terminal, change `inspect=()` to `inspect=(-it)`
+before running the command. A failed test then opens a shell in its container. Use
+`grep -a -C 3 FAIL /tmp/run.log` to find the failing check. Type `exit` to discard the log and
+return the original test status. Leave inspection off in CI and shared terminals.
+
 ```sh
 (
 set -euo pipefail
+inspect=()
+if ((${#inspect[@]})) && ! [[ -t 0 && -t 1 && -t 2 ]]; then
+  echo "Use a private terminal for inspection." >&2
+  exit 1
+fi
 test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
 revision=$(git rev-parse HEAD)
 image=docker.io/library/golang@sha256:8c4f7ee39e95f12739404475e5be21f2be462ddeb4470eb0f88f5edbd330a375
@@ -75,21 +85,29 @@ git archive "$revision" |
     '
 for example in ferry street guides; do
   echo "Reading $example"
-  podman run --rm --pull=never --network=none --http-proxy=false \
+  podman run --rm "${inspect[@]}" --log-driver=none --pull=never --network=none --http-proxy=false \
     -v "$cache:/cache:ro" -e GOMAXPROCS=3 -e DGRAPH_GQL_ISOLATED=1 \
     -e DGRAPH_GQL_EXAMPLE="$example" "$image" sh -ec '
       umask 077
       ln -s /cache/dgraph /go/bin/dgraph
       cd /tmp
       if [ "$DGRAPH_GQL_EXAMPLE" = guides ]; then
-        /cache/walk -test.v -test.run "^TestGQLExamples$" -test.timeout=5m >/tmp/run.log 2>&1
-        grep -aE "GQL (city|europe|bookstore)/" /tmp/run.log
-        grep -a "^--- PASS: TestGQLExamples " /tmp/run.log
+        name=TestGQLExamples
+        result="GQL (city|europe|bookstore)/"
       else
-        /cache/walk -test.v -test.run "^TestFerryWalkthrough$" -test.timeout=5m >/tmp/run.log 2>&1
-        grep -a "Walkthrough s =" /tmp/run.log
-        grep -a "^--- PASS: TestFerryWalkthrough " /tmp/run.log
+        name=TestFerryWalkthrough
+        result="Walkthrough s ="
       fi
+      /cache/walk -test.v -test.run "^${name}$" -test.timeout=5m >/tmp/run.log 2>&1 || {
+        status=$?
+        if [ -t 0 ]; then
+          echo "$name failed. Inspect /tmp/run.log privately, then type exit." >&2
+          sh -i || true
+        fi
+        exit "$status"
+      }
+      grep -aE "$result" /tmp/run.log
+      grep -a "^--- PASS: $name " /tmp/run.log
     '
 done
 )
