@@ -122,7 +122,7 @@ func processWithBackupRequest(
 // query.
 func ProcessTaskOverNetwork(ctx context.Context, q *pb.Query) (*pb.Result, error) {
 	attr := q.Attr
-	gid, err := groups().BelongsToReadOnly(attr, q.ReadTs)
+	gid, localOnly, err := taskGroup(ctx, q)
 	switch {
 	case err != nil:
 		return nil, err
@@ -140,6 +140,10 @@ func ProcessTaskOverNetwork(ctx context.Context, q *pb.Query) (*pb.Result, error
 	if groups().ServesGroup(gid) {
 		// No need for a network call, as this should be run from within this instance.
 		return processTask(ctx, q, gid)
+	}
+	if localOnly {
+		// Membership may have changed since dispatch. Never send a local read over gRPC.
+		return nil, errUnservedTablet
 	}
 
 	// Add span for cross-alpha network call
@@ -1073,15 +1077,14 @@ func processTask(ctx context.Context, q *pb.Query, gid uint32) (*pb.Result, erro
 	// zero, then it wouldn't know that this group is no longer serving this
 	// predicate. There's no issue if a we are serving a particular tablet and
 	// we get partitioned away from group zero as long as it's not removed.
-	// BelongsToReadOnly is called instead of BelongsTo to prevent this alpha
-	// from requesting to serve this tablet.
-	knownGid, err := groups().BelongsToReadOnly(q.Attr, q.ReadTs)
+	// Repeat the same lookup policy used at dispatch after both waits.
+	knownGid, localOnly, err := taskGroup(ctx, q)
 	switch {
 	case err != nil:
 		return nil, err
 	case knownGid == 0:
 		return nil, errNonExistentTablet
-	case knownGid != groups().groupId():
+	case knownGid != groups().groupId() || (localOnly && knownGid != gid):
 		return nil, errUnservedTablet
 	}
 
