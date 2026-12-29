@@ -63,20 +63,43 @@ func IntersectCompressedWith(pack *pb.UidPack, afterUID uint64, v, o *pb.List) {
 func IntersectCompressedWithLinJump(dec *codec.Decoder, v []uint64, o *[]uint64) {
 	m := len(v)
 	k := 0
-	_, off := IntersectWithLin(dec.Uids(), v[k:], o)
-	k += off
+	u := dec.Uids()
 
 	for k < m {
-		u := dec.LinearSeek(v[k])
+		_, off := IntersectWithLin(u, v[k:], o)
+		k += off
+		if k >= m {
+			break
+		}
+
+		// Candidates above the last uid of the current block but below the
+		// base of the next block cannot match in any block. Skip them all at
+		// once instead of advancing one candidate at a time, which made
+		// LinearSeek unpack the same block again for every such candidate.
+		// After the last block PeekNextBase is math.MaxUint64, so this also
+		// skips every remaining candidate. That sentinel must not be confused
+		// with a real next block whose base is math.MaxUint64: candidates equal
+		// to it can still match that block. A candidate equal to the last uid
+		// of the block is not skipped, so duplicate candidates still match
+		// the block again as before.
+		hasNext := dec.BlockIdx()+1 < len(dec.Pack.Blocks)
+		next := dec.PeekNextBase()
+		for k < m && (v[k] < next || (!hasNext && v[k] == next)) &&
+			(len(u) == 0 || v[k] > u[len(u)-1]) {
+			k++
+		}
+		if k >= m {
+			break
+		}
+
+		// Advance to the last block whose base is <= v[k], without stepping
+		// past the final block (LinearSeek would, for a math.MaxUint64 base).
+		for dec.BlockIdx()+1 < len(dec.Pack.Blocks) && v[k] >= dec.PeekNextBase() {
+			u = dec.Next()
+		}
 		if len(u) == 0 {
 			break
 		}
-		_, off := IntersectWithLin(u, v[k:], o)
-		if off == 0 {
-			off = 1 // If v[k] isn't in u, move forward.
-		}
-
-		k += off
 	}
 }
 

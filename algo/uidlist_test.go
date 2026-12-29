@@ -7,6 +7,7 @@ package algo
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"testing"
@@ -625,6 +626,70 @@ func TestIntersectCompressedWithLinJump(t *testing.T) {
 			IntersectCompressedWithLinJump(&dec, otherNums, &actual)
 			require.Equal(t, commonNums, actual)
 			codec.FreePack(pack)
+		}
+	}
+}
+
+// Candidates that fall between two blocks, or above the last block, must not
+// change the result. They used to be advanced one at a time, unpacking the
+// same block for each of them (see issue #9934).
+func TestIntersectCompressedWithLinJumpCandidatesOutsideBlocks(t *testing.T) {
+	blockNums := []uint64{10, 11, 12, 13, 100, 101, 102, 103}
+	candidates := []uint64{5, 10, 50, 51, 52, 100, 103, 103}
+	for uid := uint64(200); uid < 10000; uid++ {
+		candidates = append(candidates, uid)
+	}
+	candidates = append(candidates, math.MaxUint64)
+
+	enc := codec.Encoder{BlockSize: 4}
+	for _, num := range blockNums {
+		enc.Add(num)
+	}
+	pack := enc.Done()
+	defer codec.FreePack(pack)
+
+	dec := codec.Decoder{Pack: pack}
+	dec.Seek(0, codec.SeekStart)
+	actual := make([]uint64, 0)
+	IntersectCompressedWithLinJump(&dec, candidates, &actual)
+	require.Equal(t, []uint64{10, 100, 103, 103}, actual)
+}
+
+func TestIntersectCompressedWithLinJumpMaxUint64Block(t *testing.T) {
+	enc := codec.Encoder{BlockSize: 1}
+	enc.Add(1)
+	enc.Add(math.MaxUint64)
+	pack := enc.Done()
+	defer codec.FreePack(pack)
+
+	dec := codec.Decoder{Pack: pack}
+	dec.Seek(0, codec.SeekStart)
+	actual := make([]uint64, 0)
+	IntersectCompressedWithLinJump(&dec, []uint64{2, math.MaxUint64, math.MaxUint64}, &actual)
+	require.Equal(t, []uint64{math.MaxUint64, math.MaxUint64}, actual)
+}
+
+func BenchmarkIntersectCompressedWithLinJumpCandidatesAboveLastBlock(b *testing.B) {
+	enc := codec.Encoder{BlockSize: 256}
+	for uid := uint64(1); uid <= 1024; uid++ {
+		enc.Add(uid)
+	}
+	pack := enc.Done()
+	defer codec.FreePack(pack)
+
+	candidates := make([]uint64, 0, 10000)
+	for uid := uint64(100000); uid < 110000; uid++ {
+		candidates = append(candidates, uid)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dec := codec.Decoder{Pack: pack}
+		dec.Seek(0, codec.SeekStart)
+		actual := make([]uint64, 0)
+		IntersectCompressedWithLinJump(&dec, candidates, &actual)
+		if len(actual) != 0 {
+			b.Fatalf("expected no matches, got %v", actual)
 		}
 	}
 }
