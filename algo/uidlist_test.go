@@ -655,6 +655,20 @@ func TestIntersectCompressedWithLinJumpCandidatesOutsideBlocks(t *testing.T) {
 	require.Equal(t, []uint64{10, 100, 103, 103}, actual)
 }
 
+func TestIntersectCompressedWithLinJumpMaxUint64Block(t *testing.T) {
+	enc := codec.Encoder{BlockSize: 1}
+	enc.Add(1)
+	enc.Add(math.MaxUint64)
+	pack := enc.Done()
+	defer codec.FreePack(pack)
+
+	dec := codec.Decoder{Pack: pack}
+	dec.Seek(0, codec.SeekStart)
+	actual := make([]uint64, 0)
+	IntersectCompressedWithLinJump(&dec, []uint64{2, math.MaxUint64, math.MaxUint64}, &actual)
+	require.Equal(t, []uint64{math.MaxUint64, math.MaxUint64}, actual)
+}
+
 func BenchmarkIntersectCompressedWithLinJumpCandidatesAboveLastBlock(b *testing.B) {
 	enc := codec.Encoder{BlockSize: 256}
 	for uid := uint64(1); uid <= 1024; uid++ {

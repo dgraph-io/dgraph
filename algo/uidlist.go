@@ -7,7 +7,6 @@ package algo
 
 import (
 	"container/heap"
-	"math"
 	"sort"
 	"sync"
 
@@ -78,11 +77,14 @@ func IntersectCompressedWithLinJump(dec *codec.Decoder, v []uint64, o *[]uint64)
 		// once instead of advancing one candidate at a time, which made
 		// LinearSeek unpack the same block again for every such candidate.
 		// After the last block PeekNextBase is math.MaxUint64, so this also
-		// skips every remaining candidate. A candidate equal to the last uid
+		// skips every remaining candidate. That sentinel must not be confused
+		// with a real next block whose base is math.MaxUint64: candidates equal
+		// to it can still match that block. A candidate equal to the last uid
 		// of the block is not skipped, so duplicate candidates still match
 		// the block again as before.
+		hasNext := dec.BlockIdx()+1 < len(dec.Pack.Blocks)
 		next := dec.PeekNextBase()
-		for k < m && (v[k] < next || (next == math.MaxUint64 && v[k] == next)) &&
+		for k < m && (v[k] < next || (!hasNext && v[k] == next)) &&
 			(len(u) == 0 || v[k] > u[len(u)-1]) {
 			k++
 		}
@@ -90,7 +92,11 @@ func IntersectCompressedWithLinJump(dec *codec.Decoder, v []uint64, o *[]uint64)
 			break
 		}
 
-		u = dec.LinearSeek(v[k])
+		// Advance to the last block whose base is <= v[k], without stepping
+		// past the final block (LinearSeek would, for a math.MaxUint64 base).
+		for dec.BlockIdx()+1 < len(dec.Pack.Blocks) && v[k] >= dec.PeekNextBase() {
+			u = dec.Next()
+		}
 		if len(u) == 0 {
 			break
 		}
