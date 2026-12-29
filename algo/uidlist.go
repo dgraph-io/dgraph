@@ -7,6 +7,7 @@ package algo
 
 import (
 	"container/heap"
+	"math"
 	"sort"
 	"sync"
 
@@ -63,20 +64,36 @@ func IntersectCompressedWith(pack *pb.UidPack, afterUID uint64, v, o *pb.List) {
 func IntersectCompressedWithLinJump(dec *codec.Decoder, v []uint64, o *[]uint64) {
 	m := len(v)
 	k := 0
-	_, off := IntersectWithLin(dec.Uids(), v[k:], o)
-	k += off
+	u := dec.Uids()
 
 	for k < m {
-		u := dec.LinearSeek(v[k])
+		_, off := IntersectWithLin(u, v[k:], o)
+		k += off
+		if k >= m {
+			break
+		}
+
+		// Candidates above the last uid of the current block but below the
+		// base of the next block cannot match in any block. Skip them all at
+		// once instead of advancing one candidate at a time, which made
+		// LinearSeek unpack the same block again for every such candidate.
+		// After the last block PeekNextBase is math.MaxUint64, so this also
+		// skips every remaining candidate. A candidate equal to the last uid
+		// of the block is not skipped, so duplicate candidates still match
+		// the block again as before.
+		next := dec.PeekNextBase()
+		for k < m && (v[k] < next || (next == math.MaxUint64 && v[k] == next)) &&
+			(len(u) == 0 || v[k] > u[len(u)-1]) {
+			k++
+		}
+		if k >= m {
+			break
+		}
+
+		u = dec.LinearSeek(v[k])
 		if len(u) == 0 {
 			break
 		}
-		_, off := IntersectWithLin(u, v[k:], o)
-		if off == 0 {
-			off = 1 // If v[k] isn't in u, move forward.
-		}
-
-		k += off
 	}
 }
 
