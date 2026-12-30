@@ -251,3 +251,83 @@ func TestTypeSanityCheck(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Field in type definition cannot have tokenizers")
 }
+
+func TestRunMutationSetThenDeleteIndexedList(t *testing.T) {
+	dir, err := os.MkdirTemp("", "storetest_")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+
+	opt := badger.DefaultOptions(dir)
+	ps, err := badger.OpenManaged(opt)
+	require.NoError(t, err)
+	pstore = ps
+	// Not using posting list cache
+	posting.Init(ps, 0, false)
+	Init(ps)
+	err = schema.ParseBytes([]byte("tag: [string] @index(exact) ."), 1)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	attr := x.AttrInRootNamespace("tag")
+
+	commit := func(txn *posting.Txn, commitTs uint64) {
+		txn.Update()
+		w := posting.NewTxnWriter(ps)
+		require.NoError(t, txn.CommitToDisk(w, commitTs))
+		require.NoError(t, w.Flush())
+		txn.UpdateCachedKeys(commitTs)
+	}
+
+	// Txn 1: store tag="Person" on Entity 1.
+	txn1 := posting.Oracle().RegisterStartTs(9001)
+	err = runMutation(ctx, &pb.DirectedEdge{
+		Entity:    1,
+		Attr:      attr,
+		Value:     []byte("Person"),
+		ValueType: pb.Posting_STRING,
+		Op:        pb.DirectedEdge_SET,
+	}, txn1)
+	require.NoError(t, err)
+	commit(txn1, 9002)
+
+	// Txn 2: SET tag="Agent" and then DEL tag="Person" on the same node in one
+	// transaction. The DELETE must clear the index entry of the stored value.
+	txn2 := posting.Oracle().RegisterStartTs(9003)
+	err = runMutation(ctx, &pb.DirectedEdge{
+		Entity:    1,
+		Attr:      attr,
+		Value:     []byte("Agent"),
+		ValueType: pb.Posting_STRING,
+		Op:        pb.DirectedEdge_SET,
+	}, txn2)
+	require.NoError(t, err)
+	err = runMutation(ctx, &pb.DirectedEdge{
+		Entity:    1,
+		Attr:      attr,
+		Value:     []byte("Person"),
+		ValueType: pb.Posting_STRING,
+		Op:        pb.DirectedEdge_DEL,
+	}, txn2)
+	require.NoError(t, err)
+	commit(txn2, 9004)
+
+	// The index keys carry the exact tokenizer identifier (0x02) as prefix.
+	person, err := posting.GetNoStore(x.IndexKey(attr, "\x02Person"), 9005)
+	require.NoError(t, err)
+	personUids, err := person.Uids(posting.ListOptions{ReadTs: 9005})
+	require.NoError(t, err)
+	require.Empty(t, personUids.Uids, "deleted value still present in the index")
+
+	agent, err := posting.GetNoStore(x.IndexKey(attr, "\x02Agent"), 9005)
+	require.NoError(t, err)
+	agentUids, err := agent.Uids(posting.ListOptions{ReadTs: 9005})
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, agentUids.Uids)
+
+	data, err := posting.GetNoStore(x.DataKey(attr, 1), 9005)
+	require.NoError(t, err)
+	vals, err := data.AllValues(9005)
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	require.Equal(t, []byte("Agent"), vals[0].Value.([]byte))
+}

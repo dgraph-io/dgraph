@@ -84,7 +84,9 @@ func runMutation(ctx context.Context, edge *pb.DirectedEdge, txn *posting.Txn) e
 	// The following is a performance optimization which allows us to not read a posting list from
 	// disk. We calculate this based on how AddMutationWithIndex works. The general idea is that if
 	// we're not using the read posting list, we don't need to retrieve it. We need the posting list
-	// if we're doing count index or delete operation. For scalar predicates, we just get the last item merged.
+	// if we're doing count index, a delete, or a SET on an indexed list predicate (the cached list
+	// is reused by a later delete in the same transaction). For scalar predicates, we just get the
+	// last item merged.
 	// In other cases, we can just create a posting list facade in memory and use it to store the delta in Badger.
 	// Later, the rollup operation would consolidate all these deltas into a posting list.
 	isList := su.GetList()
@@ -99,8 +101,14 @@ func runMutation(ctx context.Context, edge *pb.DirectedEdge, txn *posting.Txn) e
 	case edge.Op == pb.DirectedEdge_DEL:
 		// Covers various delete cases to keep things simple.
 		getFn = txn.Get
+	case schema.State().IsIndexed(ctx, edge.Attr):
+		// Load the stored posting list, not a delta-only placeholder. A
+		// delta-only list cached here is reused by a later DEL on the same key
+		// in this transaction, so the stored value would not be found and its
+		// index entry would not be removed.
+		getFn = txn.Get
 	default:
-		// Only count index needs to be read. For other indexes on list, we don't need to read any data.
+		// Unindexed list predicates: only deltas are needed since no index is updated.
 		// For indexes on scalar prediactes, only the last element needs to be left.
 		// Delete cases covered above.
 		getFn = txn.GetFromDelta
