@@ -720,7 +720,10 @@ func TestCountDeleteOwnSetAcrossMutations(t *testing.T) {
 	require.NoError(t, txn.CommitToDisk(writer, commitTs))
 	require.NoError(t, writer.Flush())
 
-	for _, key := range [][]byte{x.DataKey(attr, 1), x.ReverseKey(attr, 23)} {
+	for _, key := range [][]byte{
+		x.DataKey(attr, 1), x.ReverseKey(attr, 23),
+		x.CountKey(attr, 1, false), x.CountKey(attr, 1, true),
+	} {
 		l, err := GetNoStore(key, 12)
 		require.NoError(t, err)
 		uids, err := l.Uids(ListOptions{ReadTs: 12})
@@ -744,18 +747,18 @@ func TestFillContextKeepsConcurrentMutation(t *testing.T) {
 		require.NoError(t, err)
 		return l
 	}
-	apply := func(l *List, op pb.DirectedEdge_Op) {
-		edge := &pb.DirectedEdge{ValueId: 23, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+	apply := func(l *List, op pb.DirectedEdge_Op, uid uint64) {
+		edge := &pb.DirectedEdge{ValueId: uid, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
 		require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
 	}
 
-	apply(get(), pb.DirectedEdge_SET)
+	apply(get(), pb.DirectedEdge_SET, 23)
 	txn.Update()
 
-	apply(get(), pb.DirectedEdge_DEL)
+	apply(get(), pb.DirectedEdge_DEL, 23)
 	l := get()
 	txn.FillContext(&api.TxnContext{}, 1) // The first request's response.
-	apply(l, pb.DirectedEdge_SET)
+	apply(l, pb.DirectedEdge_SET, 24)
 	txn.Update()
 
 	txn.UpdateCachedKeys(commitTs)
@@ -765,5 +768,41 @@ func TestFillContextKeepsConcurrentMutation(t *testing.T) {
 
 	stored, err := GetNoStore(x.DataKey(attr, 1), 22)
 	require.NoError(t, err)
-	require.Equal(t, []uint64{23}, uids(stored, 22))
+	require.Equal(t, []uint64{24}, uids(stored, 22))
+}
+
+// The transaction deletes a committed edge in one request, then sets and deletes it again in the next. The
+// first request's DEL has to survive.
+func TestCountDeleteCommittedEdgeAcrossMutations(t *testing.T) {
+	require.NoError(t, pstore.DropAll())
+	MemLayerInstance.clear()
+	require.NoError(t, schema.ParseBytes([]byte("testcountkept: [uid] @count ."), 1))
+	attr := x.AttrInRootNamespace("testcountkept")
+
+	run := func(startTs uint64, requests ...[]pb.DirectedEdge_Op) {
+		txn := Oracle().RegisterStartTs(startTs)
+		for _, ops := range requests {
+			for _, op := range ops {
+				l, err := txn.Get(x.DataKey(attr, 1))
+				require.NoError(t, err)
+				edge := &pb.DirectedEdge{ValueId: 23, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+				require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
+			}
+			txn.Update()
+		}
+		txn.UpdateCachedKeys(startTs + 1)
+		writer := NewTxnWriter(pstore)
+		require.NoError(t, txn.CommitToDisk(writer, startTs+1))
+		require.NoError(t, writer.Flush())
+	}
+
+	const set, del = pb.DirectedEdge_SET, pb.DirectedEdge_DEL
+	run(30, []pb.DirectedEdge_Op{set})
+	run(40, []pb.DirectedEdge_Op{del}, []pb.DirectedEdge_Op{set, del})
+
+	for _, key := range [][]byte{x.DataKey(attr, 1), x.CountKey(attr, 1, false)} {
+		l, err := GetNoStore(key, 42)
+		require.NoError(t, err)
+		require.Empty(t, uids(l, 42))
+	}
 }
