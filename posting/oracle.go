@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 	ostats "go.opencensus.io/stats"
 
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
+	"github.com/dgraph-io/dgraph/v25/schema"
 	"github.com/dgraph-io/dgraph/v25/tok/index"
 	"github.com/dgraph-io/dgraph/v25/x"
 )
@@ -93,21 +95,7 @@ func (vt *viTxn) GetWithLockHeld(key []byte) ([]byte, error) {
 }
 
 func (vt *viTxn) GetValueFromPostingList(pl *List) ([]byte, error) {
-	if pl.cache != nil {
-		return pl.cache, nil
-	}
-	value := pl.findStaticValue(vt.delegate.StartTs)
-
-	if value == nil || len(value.Postings) == 0 {
-		return nil, ErrNoValue
-	}
-
-	if value.Postings[0].Op == Del {
-		return nil, ErrNoValue
-	}
-
-	pl.cache = value.Postings[0].Value
-	return pl.cache, nil
+	return NewViLocalCache(vt.delegate.cache).GetValueFromPostingList(pl)
 }
 
 func (vt *viTxn) AddMutation(ctx context.Context, key []byte, t *index.KeyValue) error {
@@ -175,6 +163,19 @@ func (txn *Txn) GetScalarList(key []byte) (*List, error) {
 			l.plist = pl
 		} else {
 			if pl.CommitTs == 0 {
+				if slices.ContainsFunc(pl.Postings, hasDeleteAll) {
+					pk, err := x.Parse(key)
+					if err != nil {
+						return nil, err
+					}
+					// These postings become part of this transaction. Leave out a committed delete, which would
+					// remove other languages. A uid has none, and @count needs it when the value is deleted.
+					ctx := schema.GetWriteContext(context.Background())
+					su, _ := schema.State().Get(ctx, pk.Attr)
+					if su.ValueType != pb.Posting_UID && !schema.State().HasCount(ctx, pk.Attr) {
+						pl.Postings = slices.DeleteFunc(pl.Postings, hasDeleteAll)
+					}
+				}
 				l.mutationMap.setCurrentEntries(txn.StartTs, pl)
 			} else {
 				l.mutationMap.insertCommittedPostings(pl)

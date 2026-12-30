@@ -1965,3 +1965,55 @@ func TestUidsDoesNotApplyANegativeFirst(t *testing.T) {
 		require.Equal(t, []uint64{6, 8, 10}, got.Uids, "warmed: %t", warmed)
 	}
 }
+
+func TestGetSinglePostingLeavesPendingMutationAlone(t *testing.T) {
+	require.NoError(t, schema.ParseBytes([]byte("singlepending: string ."), 1))
+	attr := x.AttrInRootNamespace("singlepending")
+	key := x.DataKey(attr, 1)
+	txn := NewTxn(5)
+	l, err := txn.GetScalarList(key)
+	require.NoError(t, err)
+	addMutationHelper(t, l, &pb.DirectedEdge{Attr: attr, Value: []byte(x.Star)}, Del, txn)
+	addMutationHelper(t, l, &pb.DirectedEdge{Attr: attr, Value: []byte("new")}, Set, txn)
+
+	before := l.getMutation(5)
+	pl, err := txn.cache.GetSinglePosting(key)
+	require.NoError(t, err)
+	require.Len(t, pl.Postings, 1)
+	require.Equal(t, "new", string(pl.Postings[0].Value))
+	require.Equal(t, before, l.getMutation(5))
+}
+
+// An overwrite normally replaces a value that is counted already, but not beside a delete of everything.
+func TestLengthOfOverwriteBesideDeleteAll(t *testing.T) {
+	postings := func() *pb.PostingList {
+		return &pb.PostingList{CommitTs: 10, Postings: []*pb.Posting{
+			createDeleteAllPosting(), {Uid: 7, Op: Ovr}}}
+	}
+	newList := func() *List {
+		return &List{plist: &pb.PostingList{}, mutationMap: newMutableLayer()}
+	}
+	length := func(l *List, readTs uint64) int {
+		l.RLock()
+		defer l.RUnlock()
+		return l.GetLength(readTs)
+	}
+
+	pending := newList()
+	pending.mutationMap.setCurrentEntries(5, postings())
+	require.Equal(t, 1, length(pending, 5), "in the transaction")
+
+	read := newList()
+	read.mutationMap.insertCommittedPostings(postings())
+	require.Equal(t, 1, length(read, 10), "read from Badger")
+
+	cached := newList()
+	cached.setMutationAfterCommit(5, 10, postings(), true)
+	require.Equal(t, 1, length(cached, 10), "committed into the cache")
+	require.Equal(t, 1, length(cached, math.MaxUint64), "committed into the cache")
+
+	for _, l := range []*List{read, cached} {
+		l.setMutationAfterCommit(15, 20, &pb.PostingList{Postings: []*pb.Posting{{Uid: 7, Op: Ovr}}}, true)
+		require.Equal(t, 1, length(l, 20), "a later overwrite")
+	}
+}
