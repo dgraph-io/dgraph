@@ -615,3 +615,84 @@ func TestNeedsListTypeRebuild(t *testing.T) {
 	require.False(t, rebuild)
 	require.Error(t, err)
 }
+
+// Sequences of mutations on one uid inside a single transaction, on a count-indexed list. The length seen by
+// later mutations in the transaction, and the uids left after commit, must match the net effect.
+func TestCountMutationSequencesInTxn(t *testing.T) {
+	const (
+		S = pb.DirectedEdge_SET
+		D = pb.DirectedEdge_DEL
+	)
+	tests := []struct {
+		name       string
+		committed  bool
+		ops        []pb.DirectedEdge_Op
+		wantLength int
+		wantUids   []uint64
+	}{
+		{"new: set, set, delete", false, []pb.DirectedEdge_Op{S, S, D}, 0, nil},
+		{"new: set, delete, set", false, []pb.DirectedEdge_Op{S, D, S}, 1, []uint64{5}},
+		{"committed: set, delete", true, []pb.DirectedEdge_Op{S, D}, 0, nil},
+		{"committed: set, set, delete", true, []pb.DirectedEdge_Op{S, S, D}, 0, nil},
+		{"committed: set, delete, set", true, []pb.DirectedEdge_Op{S, D, S}, 1, []uint64{5}},
+		{"committed: delete, set", true, []pb.DirectedEdge_Op{D, S}, 1, []uint64{5}},
+		{"committed: delete", true, []pb.DirectedEdge_Op{D}, 0, nil},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The oracle keeps transactions by start ts, so every case needs its own timestamps.
+			base := uint64(1000 * (i + 1))
+			require.NoError(t, pstore.DropAll())
+			MemLayerInstance.clear()
+			require.NoError(t, schema.ParseBytes([]byte("testcountseq: [uid] @count @reverse ."), 1))
+			attr := x.AttrInRootNamespace("testcountseq")
+			apply := func(txn *Txn, op pb.DirectedEdge_Op) *List {
+				l, err := txn.Get(x.DataKey(attr, 1))
+				require.NoError(t, err)
+				edge := &pb.DirectedEdge{ValueId: 5, ValueType: pb.Posting_UID, Attr: attr, Entity: 1, Op: op}
+				require.NoError(t, l.AddMutationWithIndex(context.Background(), edge, txn))
+				return l
+			}
+			commit := func(txn *Txn, ts uint64) {
+				txn.Update()
+				txn.UpdateCachedKeys(ts)
+				writer := NewTxnWriter(pstore)
+				require.NoError(t, txn.CommitToDisk(writer, ts))
+				require.NoError(t, writer.Flush())
+			}
+
+			if tc.committed {
+				setup := Oracle().RegisterStartTs(base + 8)
+				apply(setup, S)
+				commit(setup, base+9)
+			}
+			txn := Oracle().RegisterStartTs(base + 10)
+			var l *List
+			for _, op := range tc.ops {
+				l = apply(txn, op)
+			}
+			l.RLock()
+			length := l.GetLength(base + 10)
+			l.RUnlock()
+			require.Equal(t, tc.wantLength, length)
+			commit(txn, base+11)
+
+			l, err := GetNoStore(x.DataKey(attr, 1), base+12)
+			require.NoError(t, err)
+			uids, err := l.Uids(ListOptions{ReadTs: base + 12})
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.wantUids, uids.Uids)
+
+			// The count index must agree: uid 1 is under count 1 only if one edge is left.
+			var wantCounted []uint64
+			if tc.wantLength == 1 {
+				wantCounted = []uint64{1}
+			}
+			cl, err := GetNoStore(x.CountKey(attr, 1, false), base+12)
+			require.NoError(t, err)
+			counted, err := cl.Uids(ListOptions{ReadTs: base + 12})
+			require.NoError(t, err)
+			require.ElementsMatch(t, wantCounted, counted.Uids)
+		})
+	}
+}
