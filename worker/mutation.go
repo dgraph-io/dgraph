@@ -88,8 +88,9 @@ func runMutation(ctx context.Context, edge *pb.DirectedEdge, txn *posting.Txn) e
 	isList := su.GetList()
 	var getFn func(key []byte) (*posting.List, error)
 	switch {
-	case len(edge.Lang) == 0 && !isList:
-		// Scalar Predicates, without lang
+	case len(edge.Lang) == 0 && !isList && !su.GetCount():
+		// Scalar Predicates, without lang or count. GetScalarList loads the committed value as if this
+		// transaction had set it, which gets the length wrong when a count index has to be maintained.
 		getFn = txn.GetScalarList
 	case len(edge.Lang) > 0 || su.GetCount():
 		// Language or Count Index
