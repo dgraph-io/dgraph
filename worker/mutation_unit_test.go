@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -116,6 +117,84 @@ func TestReverseEdgeSetDel(t *testing.T) {
 	c := pl.GetLength(5)
 	pl.RUnlock()
 	require.Equal(t, 2, c)
+}
+
+// A count-indexed scalar must keep its value, length and count index right when the committed value is
+// overwritten or deleted by later transactions.
+func TestCountScalarAcrossTxns(t *testing.T) {
+	dir, err := os.MkdirTemp("", "storetest_")
+	x.Check(err)
+	defer os.RemoveAll(dir)
+
+	ps, err := badger.OpenManaged(badger.DefaultOptions(dir))
+	x.Check(err)
+	pstore = ps
+	posting.Init(ps, 0, false)
+	Init(ps)
+
+	// Each string is one transaction: "+a" sets "a" and "-a" deletes it.
+	tests := []struct {
+		txns []string
+		want string
+	}{
+		{[]string{"+a", "-a"}, ""},
+		{[]string{"+a", "+b"}, "b"},
+		{[]string{"+a", "+b", "-b"}, ""},
+		{[]string{"+a", "+b", "-b", "+b"}, "b"},
+		{[]string{"+a", "-a +a"}, "a"},
+		{[]string{"+a", "+b -b"}, ""},
+		{[]string{"+a", "+b -b +b"}, "b"},
+		{[]string{"+a", "+b +c -c"}, ""},
+	}
+	ctx := context.Background()
+	for i, tc := range tests {
+		t.Run(strings.Join(tc.txns, ", "), func(t *testing.T) {
+			require.NoError(t, ps.DropAll())
+			posting.ResetCache()
+			require.NoError(t, schema.ParseBytes([]byte("countname: string @count ."), 1))
+			attr := x.AttrInRootNamespace("countname")
+
+			ts := uint64(1000 * (i + 1))
+			for _, ops := range tc.txns {
+				ts += 10
+				txn := posting.Oracle().RegisterStartTs(ts)
+				for _, op := range strings.Fields(ops) {
+					edge := &pb.DirectedEdge{Value: []byte(op[1:]), ValueType: pb.Posting_STRING,
+						Attr: attr, Entity: 1, Op: pb.DirectedEdge_SET}
+					if op[0] == '-' {
+						edge.Op = pb.DirectedEdge_DEL
+					}
+					require.NoError(t, runMutation(ctx, edge, txn))
+					txn.Update()
+				}
+				txn.UpdateCachedKeys(ts + 1)
+				writer := posting.NewTxnWriter(ps)
+				require.NoError(t, txn.CommitToDisk(writer, ts+1))
+				require.NoError(t, writer.Flush())
+				posting.ResetCache()
+			}
+
+			l, err := posting.GetNoStore(x.DataKey(attr, 1), ts+2)
+			require.NoError(t, err)
+			vals, err := l.AllValues(ts + 2)
+			require.NoError(t, err)
+			var got string
+			for _, v := range vals {
+				got += string(v.Value.([]byte))
+			}
+			require.Equal(t, tc.want, got)
+
+			cl, err := posting.GetNoStore(x.CountKey(attr, 1, false), ts+2)
+			require.NoError(t, err)
+			counted, err := cl.Uids(posting.ListOptions{ReadTs: ts + 2})
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Empty(t, counted.Uids)
+			} else {
+				require.Equal(t, []uint64{1}, counted.Uids)
+			}
+		})
+	}
 }
 
 func TestConvertEdgeType(t *testing.T) {

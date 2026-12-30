@@ -90,8 +90,9 @@ func runMutation(ctx context.Context, edge *pb.DirectedEdge, txn *posting.Txn) e
 	isList := su.GetList()
 	var getFn func(key []byte) (*posting.List, error)
 	switch {
-	case len(edge.Lang) == 0 && !isList:
-		// Scalar Predicates, without lang
+	case len(edge.Lang) == 0 && !isList && !su.GetCount():
+		// Scalar Predicates, without lang or count. GetScalarList loads the committed value as if this
+		// transaction had set it, which gets the length wrong when a count index has to be maintained.
 		getFn = txn.GetScalarList
 	case len(edge.Lang) > 0 || su.GetCount():
 		// Language or Count Index
@@ -622,13 +623,13 @@ func Timestamps(ctx context.Context, num *pb.Num) (*pb.AssignedIds, error) {
 // groups().groupId() is not meaningful; group 1 is the lone data group.
 const embeddedDefaultGroup uint32 = 1
 
-func fillTxnContext(tctx *api.TxnContext, startTs uint64, isErrored bool) {
+func fillTxnContext(tctx *api.TxnContext, startTs uint64) {
 	if txn := posting.Oracle().GetTxn(startTs); txn != nil {
 		gid := embeddedDefaultGroup
 		if !hooks.IsEnabled() {
 			gid = groups().groupId()
 		}
-		txn.FillContext(tctx, gid, isErrored)
+		txn.FillContext(tctx, gid)
 	}
 	// We do not need to fill linread mechanism anymore, because transaction
 	// start ts is sufficient to wait for, to achieve lin reads.
@@ -910,8 +911,7 @@ func (w *grpcWorker) proposeAndWait(ctx context.Context, txnCtx *api.TxnContext,
 
 	node := groups().Node
 	err := node.proposeAndWait(ctx, &pb.Proposal{Mutations: m})
-	// When we are filling txn context, we don't need to update latest delta if the transaction has failed.
-	fillTxnContext(txnCtx, m.StartTs, err != nil)
+	fillTxnContext(txnCtx, m.StartTs)
 	return err
 }
 

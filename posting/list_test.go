@@ -1965,3 +1965,29 @@ func TestUidsDoesNotApplyANegativeFirst(t *testing.T) {
 		require.Equal(t, []uint64{6, 8, 10}, got.Uids, "warmed: %t", warmed)
 	}
 }
+
+// With a count index, deleting a uid that this transaction only just SET drops the pending SET. But when the
+// value was already committed, the transaction's SET has become an OVR, and the delete has to be kept or the
+// committed value survives the transaction.
+func TestInsertPostingCountIndexDelete(t *testing.T) {
+	insert := func(ml *MutableLayer, op uint32) {
+		ml.insertPosting(&pb.Posting{Uid: 5, Op: op, StartTs: 10}, true)
+	}
+
+	t.Run("delete after overwriting a committed value", func(t *testing.T) {
+		ml := newMutableLayer()
+		ml.currentEntries = &pb.PostingList{}
+		insert(ml, Ovr)
+		insert(ml, Del)
+		require.Len(t, ml.currentEntries.Postings, 1)
+		require.Equal(t, uint32(Del), ml.currentEntries.Postings[0].Op)
+	})
+
+	t.Run("delete after setting a new value", func(t *testing.T) {
+		ml := newMutableLayer()
+		ml.currentEntries = &pb.PostingList{}
+		insert(ml, Set)
+		insert(ml, Del)
+		require.Empty(t, ml.currentEntries.Postings)
+	})
+}
