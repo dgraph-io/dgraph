@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -149,8 +150,7 @@ func (mm *MutableLayer) clone() *MutableLayer {
 	}
 }
 
-// setCurrentEntires() sets the posting in currentEntries. It's used to overwrite the currentEntires. It empties the
-// currentUids and sets the readTs.
+// setCurrentEntries() overwrites currentEntries with pl. It rebuilds currentUids from pl and sets the readTs.
 func (mm *MutableLayer) setCurrentEntries(ts uint64, pl *pb.PostingList) {
 	if mm == nil {
 		x.AssertTrue(false)
@@ -203,16 +203,11 @@ func (mm *MutableLayer) listLen(readTs uint64) int {
 
 	count := 0
 	checkPostingForCount := func(pl *pb.PostingList) {
-		for _, mpost := range pl.Postings {
-			if hasDeleteAll(mpost) {
-				// We reach here via either iterating the entire mutable layer, or for just the
-				// current entries. For both of them we can only see the latest delete all. If a
-				// posting list has a delete all marker, we still need to set count for all the other
-				// entries. Hence we need to make sure that count = 0 before we reach here.
-				continue
-			}
-			count += getLengthDelta(mpost.Op)
-		}
+		// We reach here via either iterating the entire mutable layer, or for just the
+		// current entries. For both of them we can only see the latest delete all. If a
+		// posting list has a delete all marker, we still need to set count for all the other
+		// entries. Hence we need to make sure that count = 0 before we reach here.
+		count += postingsLengthDelta(pl)
 	}
 
 	// mm.committedUidsTime could be math.MaxUint64 or the actual value. If it's MaxUint64, we know there is no
@@ -330,25 +325,26 @@ func (mm *MutableLayer) insertCommittedPostings(pl *pb.PostingList) {
 			// No need to set the length here as we are reading the list in reverse.
 			continue
 		}
-		// If this posting is less than deleteAllMarker, we don't need to add it to the mutable map results.
-		if mpost.CommitTs >= mm.deleteAllMarker {
-			mm.length += getLengthDelta(mpost.Op)
-		}
 		// We insert old postings in reverse order. So we only need to read the first update to an UID.
 		if _, ok := mm.committedUids[mpost.Uid]; !ok {
 			mm.committedUids[mpost.Uid] = mpost
 		}
 	}
+	// If these postings are older than deleteAllMarker, they don't count.
+	if pl.CommitTs >= mm.deleteAllMarker {
+		mm.length += postingsLengthDelta(pl)
+	}
 }
 
 func (mm *MutableLayer) populateUidMap(pl *pb.PostingList) {
-	if mm.currentUids != nil {
-		return
+	if mm.currentUids == nil {
+		mm.currentUids = make(map[uint64]int, len(pl.Postings))
 	}
-
-	mm.currentUids = make(map[uint64]int, len(pl.Postings))
 	for i, post := range pl.Postings {
-		mm.currentUids[post.Uid] = i
+		// A delete of everything can share its uid with a value, which must not replace it.
+		if !hasDeleteAll(post) {
+			mm.currentUids[post.Uid] = i
+		}
 	}
 }
 
@@ -371,9 +367,26 @@ func (mm *MutableLayer) insertPosting(mpost *pb.Posting, hasCountIndex bool) {
 		// current entries, we dont' insert the delete posting. If we insert the delete posting, there won't be
 		// any set posting in the list. This would mess up the count. We can do this for all types, however,
 		// there might be a performance hit becasue of it.
-		mm.populateUidMap(mm.currentEntries)
+		if mm.currentUids == nil {
+			mm.populateUidMap(mm.currentEntries)
+		}
 		if postIndex, ok := mm.currentUids[mpost.Uid]; ok {
-			if hasCountIndex && mpost.Op == Del {
+			if hasCountIndex && mpost.PostingType == pb.Posting_REF {
+				// The length adds up each transaction's changes. isNew: nothing is stored under this uid,
+				// because this transaction added it or deleted everything (always the first posting).
+				postings := mm.currentEntries.Postings
+				isNew := postings[postIndex].Op == Set || hasDeleteAll(postings[0])
+				switch {
+				case isNew && mpost.Op == Del:
+					mm.currentUids = nil
+					mm.currentEntries.Postings = slices.Delete(postings, postIndex, postIndex+1)
+					return
+				case isNew:
+					mpost.Op = Set
+				case mpost.Op == Set:
+					mpost.Op = Ovr
+				}
+			} else if hasCountIndex && mpost.Op == Del {
 				// If the posting was there before, just remove it from the map, and then remove it
 				// from the array.
 				post := mm.currentEntries.Postings[postIndex]
@@ -991,6 +1004,26 @@ func getLengthDelta(op uint32) int {
 	return 0
 }
 
+// postingsLengthDelta returns how much the postings of one transaction change the length of a list.
+func postingsLengthDelta(pl *pb.PostingList) int {
+	delta, live, deletedAll := 0, 0, false
+	for _, mpost := range pl.Postings {
+		if hasDeleteAll(mpost) {
+			deletedAll = true
+			continue
+		}
+		if mpost.Op != Del {
+			live++
+		}
+		delta += getLengthDelta(mpost.Op)
+	}
+	if deletedAll {
+		// Nothing older is left to overwrite or delete, so only the values set here count.
+		return live
+	}
+	return delta
+}
+
 // Here we update the mutableLayer as required. If the refresh is set to true, we make a new map for committedEntries
 // as it could be shared by multiple different lists. Then we update the mutableLayer to commit the data we recieved.
 // We also empty out the current stuff. (currentUids, currentEntries and readTs)
@@ -1047,8 +1080,8 @@ func (l *List) setMutationAfterCommit(startTs, commitTs uint64, pl *pb.PostingLi
 		if l.mutationMap.length == math.MaxInt64 {
 			l.mutationMap.length = 0
 		}
-		l.mutationMap.length += getLengthDelta(mpost.Op)
 	}
+	l.mutationMap.length += postingsLengthDelta(pl)
 
 	l.mutationMap.currentEntries = nil
 	l.mutationMap.readTs = 0
@@ -1132,6 +1165,10 @@ func (l *List) pickPostings(readTs uint64) (uint64, []*pb.Posting) {
 		if pi.Uid == pj.Uid {
 			ei := effective(pi.StartTs, pi.CommitTs)
 			ej := effective(pj.StartTs, pj.CommitTs)
+			if ei == ej {
+				// A value stored beside a delete of everything was set after it.
+				return hasDeleteAll(pj) && !hasDeleteAll(pi)
+			}
 			return ei > ej // Pick the higher, so we can discard older commits for the same UID.
 		}
 		return pi.Uid < pj.Uid

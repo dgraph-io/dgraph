@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -112,16 +113,14 @@ func (vc *viLocalCache) GetValueFromPostingList(pl *List) ([]byte, error) {
 	}
 	value := pl.findStaticValue(vc.delegate.startTs)
 
-	if value == nil || len(value.Postings) == 0 {
-		return nil, ErrNoValue
+	// A delete of everything may come before the value that was set after it.
+	for _, p := range value.GetPostings() {
+		if p.Op != Del {
+			pl.cache = p.Value
+			return pl.cache, nil
+		}
 	}
-
-	if value.Postings[0].Op == Del {
-		return nil, ErrNoValue
-	}
-
-	pl.cache = value.Postings[0].Value
-	return pl.cache, nil
+	return nil, ErrNoValue
 }
 
 func NewViLocalCache(delegate *LocalCache) *viLocalCache {
@@ -370,18 +369,14 @@ func (lc *LocalCache) GetSinglePosting(key []byte) (*pb.PostingList, error) {
 		return nil, err
 	}
 
-	// Filter and remove STAR_ALL and OP_DELETE Postings
-	idx := 0
-	for _, postings := range pl.Postings {
-		if hasDeleteAll(postings) {
-			return nil, nil
-		}
-		if postings.Op != Del {
-			pl.Postings[idx] = postings
-			idx++
-		}
+	// The list may be shared with the transaction or the cache, so filter a copy of it.
+	isDel := func(p *pb.Posting) bool { return p.Op == Del }
+	if slices.ContainsFunc(pl.Postings, isDel) {
+		return &pb.PostingList{
+			Postings: slices.DeleteFunc(slices.Clone(pl.Postings), isDel),
+			CommitTs: pl.CommitTs,
+		}, nil
 	}
-	pl.Postings = pl.Postings[:idx]
 	return pl, nil
 }
 
