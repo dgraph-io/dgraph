@@ -13,6 +13,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
@@ -76,6 +81,30 @@ func TestAbortVocabulary(t *testing.T) {
 			lower := strings.ToLower(wire)
 			require.Contains(t, lower, "abort")
 			require.Contains(t, lower, "retry")
+			// A Zero from before the error detail sent only this string, and the Alpha still reads
+			// the category from it for such a Zero, so the prefix must parse back to the category
+			// chosen here, and to "unknown" when the category was withheld.
+			wantLabel := tc.category
+			if tc.category == abortReasonUncategorized {
+				wantLabel = x.AbortReasonUnknown
+			}
+			require.Equal(t, wantLabel, x.ParseAbortReason(wire))
+
+			// What commit() sends: the same message, and the category as an ErrorInfo detail. The
+			// Alpha and the clients read the category from the detail, and the Alpha counts the
+			// abort under it.
+			st := status.Convert(abortStatus(tc.category, wire))
+			require.Equal(t, codes.Aborted, st.Code())
+			require.Equal(t, wire, st.Message(), "attaching the detail must not change the message")
+			require.Equal(t, wantLabel, x.AbortCategory(st))
+			detail := x.AbortErrorInfo(st.Err())
+			if tc.category == abortReasonUncategorized {
+				require.Nil(t, detail, "a withheld cause must carry no detail")
+			} else {
+				require.NotNil(t, detail)
+				require.Equal(t, tc.category, detail.GetReason())
+				require.Equal(t, x.AbortErrorInfoDomain, detail.GetDomain())
+			}
 			legacy := abortLegacyMessage + ". " + tc.rendered
 			if tc.category == abortReasonUncategorized {
 				require.Equal(t, legacy, wire, "a withheld cause must carry no prefix")
@@ -126,6 +155,35 @@ func TestAbortVocabulary(t *testing.T) {
 		fmt.Sprintf(abortDetailGroupMismatchFmt, 1, "friend", 2))
 }
 
+// TestMarkAborted pins the span attributes commit() sets when it aborts a transaction, and the
+// values of abortStage. Operators filter traces on these names, so they should not change by
+// accident. Which stage each exit of commit() reports is not covered here: commit() needs a Raft
+// node to propose through, so that is checked by reading the three call sites.
+func TestMarkAborted(t *testing.T) {
+	require.Equal(t, "early", abortStageEarly)
+	require.Equal(t, "late", abortStageLate)
+	require.Equal(t, "out-of-band", abortStageOutOfBand)
+
+	for _, stage := range []string{abortStageEarly, abortStageLate, abortStageOutOfBand} {
+		t.Run(stage, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			_, span := provider.Tracer("").Start(context.Background(), "Zero.CommitOrAbort")
+			const reason = "conflict: Transaction has been aborted. Please retry. detail"
+			markAborted(span, stage, reason)
+			span.End()
+
+			ended := recorder.Ended()
+			require.Len(t, ended, 1)
+			require.ElementsMatch(t, []attribute.KeyValue{
+				attribute.Bool("abort", true),
+				attribute.String("abortStage", stage),
+				attribute.String("abortReason", reason),
+			}, ended[0].Attributes())
+		})
+	}
+}
+
 // TestAbortReasonUncategorized pins the withholding contract: when the server cannot substantiate
 // one of the published categories it emits the bare detail with no prefix, rather than borrowing a
 // category that would imply the wrong remedy. It starts with the same sentence a pre-feature server
@@ -166,6 +224,8 @@ func TestConflictAbortReason(t *testing.T) {
 	require.True(t, strings.HasPrefix(r, abortReasonConflict+": "),
 		"want conflict prefix, got %q", r)
 	require.Equal(t, abortReason(abortReasonConflict, abortDetailConflict), r)
+	// The category commit() attaches as an error detail is the one the message is framed with.
+	require.Equal(t, abortReasonConflict, conflictAbortCategory(false))
 
 	// Stale start timestamp. The detail must name both ways startTxnTs rises — a Zero leader change
 	// and a conflict-map trim at a snapshot — because asserting only the first is wrong on the
@@ -174,6 +234,7 @@ func TestConflictAbortReason(t *testing.T) {
 	require.True(t, strings.HasPrefix(r, abortReasonStaleStartTs+": "),
 		"want stale-startts prefix, got %q", r)
 	require.Equal(t, abortReason(abortReasonStaleStartTs, abortDetailStaleStartTs), r)
+	require.Equal(t, abortReasonStaleStartTs, conflictAbortCategory(true))
 	require.Contains(t, r, "leader change")
 	require.Contains(t, r, "snapshot")
 }
@@ -315,32 +376,36 @@ func TestLateAbortStaleStartTs(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		orcErr, ctxErr error
+		wantCategory   string
 		want           string
 	}{
-		{"stale start ts", stale, nil,
+		{"stale start ts", stale, nil, abortReasonStaleStartTs,
 			abortReason(abortReasonStaleStartTs, abortDetailStaleStartTs)},
-		{"write-write conflict", conflict, nil,
+		{"write-write conflict", conflict, nil, abortReasonConflict,
 			abortReason(abortReasonConflict, abortDetailConflict)},
-		{"cancelled context", nil, context.Canceled,
+		{"cancelled context", nil, context.Canceled, abortReasonUncategorized,
 			abortReason(abortReasonUncategorized, "context canceled")},
-		{"timed out context", nil, context.DeadlineExceeded,
+		{"timed out context", nil, context.DeadlineExceeded, abortReasonUncategorized,
 			abortReason(abortReasonUncategorized, "context deadline exceeded")},
 		// The oracle would have aborted regardless of the context, so its cause wins.
-		{"conflict wins over context", conflict, context.Canceled,
+		{"conflict wins over context", conflict, context.Canceled, abortReasonConflict,
 			abortReason(abortReasonConflict, abortDetailConflict)},
-		{"stale wins over context", stale, context.DeadlineExceeded,
+		{"stale wins over context", stale, context.DeadlineExceeded, abortReasonStaleStartTs,
 			abortReason(abortReasonStaleStartTs, abortDetailStaleStartTs)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, aborted := lateAbortReason(tc.orcErr, tc.ctxErr)
+			category, got, aborted := lateAbortReason(tc.orcErr, tc.ctxErr)
 			require.True(t, aborted)
 			require.Equal(t, tc.want, got)
+			// The category is returned beside the message, not read back out of it.
+			require.Equal(t, tc.wantCategory, category)
 		})
 	}
 
-	got, aborted := lateAbortReason(nil, nil)
+	category, got, aborted := lateAbortReason(nil, nil)
 	require.False(t, aborted, "nothing rejected the commit")
 	require.Empty(t, got)
+	require.Equal(t, abortReasonUncategorized, category)
 }
 
 // TestDisplayPred pins that stripping the namespace for display can never panic on a hand-crafted

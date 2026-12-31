@@ -1,0 +1,22 @@
+{
+  "comment": "Generated from x/abort_reason.go by `go generate ./x`. Do not edit. Client libraries share these strings and should test their own copies against this file.",
+  "domain": "dgraph.io",
+  "unknown": {
+    "category": "unknown",
+    "meaning": "The server reported no category, or one this reader does not know."
+  },
+  "categories": [
+    {
+      "category": "conflict",
+      "meaning": "Another transaction committed to one of the same keys first."
+    },
+    {
+      "category": "stale-startts",
+      "meaning": "The transaction's start timestamp is older than the oldest one Zero can still validate."
+    },
+    {
+      "category": "predicate-move",
+      "meaning": "A predicate the transaction touched is being moved between groups, or finished moving while the transaction was open."
+    }
+  ]
+}

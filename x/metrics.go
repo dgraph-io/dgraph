@@ -126,7 +126,8 @@ var (
 	// TxnDiscards records count of discarded transactions by the client.
 	TxnDiscards = ostats.Int64("txn_discards_total",
 		"Number of transaction discards by the client", ostats.UnitDimensionless)
-	// TxnAborts records count of aborted transactions by the server.
+	// TxnAborts records count of aborted transactions by the server. Record it with KeyReason
+	// set, so the count is split by why the server aborted the transaction.
 	TxnAborts = ostats.Int64("txn_aborts_total",
 		"Number of transaction aborts by the server", ostats.UnitDimensionless)
 	// PBlockHitRatio records the hit ratio of posting store block cache.
@@ -170,6 +171,10 @@ var (
 
 	// KeyDirType is the tag key used to record the group for FileSystem metrics
 	KeyDirType, _ = tag.NewKey("dir")
+
+	// KeyReason is the tag key used to record why the server aborted a transaction. Its values are
+	// the abort reason categories in abort_reason.go and nothing else, so the label stays bounded.
+	KeyReason, _ = tag.NewKey("reason")
 
 	// Tag values.
 
@@ -283,7 +288,7 @@ var (
 			Measure:     TxnAborts,
 			Description: TxnAborts.Description(),
 			Aggregation: view.Count(),
-			TagKeys:     nil,
+			TagKeys:     []tag.Key{KeyReason},
 		},
 		{
 			Name:        ActiveMutations.Name(),

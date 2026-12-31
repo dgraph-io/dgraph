@@ -18,8 +18,6 @@ import (
 	"go.opentelemetry.io/otel"
 	attribute "go.opentelemetry.io/otel/attribute"
 	trace "go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/dgo/v250/protos/api"
@@ -368,10 +366,47 @@ const (
 	// but the cause does not correspond to any published category. It is not "the server does not
 	// know" — it is "there is no code for this yet".
 	abortReasonUncategorized = ""
-	abortReasonConflict      = "conflict"
-	abortReasonStaleStartTs  = "stale-startts"
-	abortReasonPredicateMove = "predicate-move"
+	// The published codes are declared once, in x, because the Alpha labels txn_aborts_total with
+	// the same strings (x.AbortCategory). An uncategorized abort is counted there as
+	// x.AbortReasonUnknown.
+	abortReasonConflict      = x.AbortReasonConflict
+	abortReasonStaleStartTs  = x.AbortReasonStaleStartTs
+	abortReasonPredicateMove = x.AbortReasonPredicateMove
 )
+
+// Values of the abortStage attribute that commit() sets on its span when it aborts a transaction:
+// where in commit() the abort was decided. The stage is for diagnosis only and is deliberately not
+// part of what the client receives. An early and a late conflict call for the same remedy, so they
+// share one category and one message; what the stage adds is how contention is behaving. A late
+// conflict has already cost a commit timestamp and a second pass over the conflict keys under the
+// oracle's write lock, so a rising share of late conflicts means transactions are losing the race
+// inside the commit window itself. The stage says when and not why, so read it together with the
+// abortReason attribute that markAborted sets beside it: a late abort can also be a stale start
+// timestamp or a request whose context ended.
+const (
+	// abortStageEarly: decided before a commit timestamp was leased, by the first conflict check or
+	// by checkPreds.
+	abortStageEarly = "early"
+	// abortStageLate: decided after a commit timestamp was leased, by Oracle.commit's second
+	// conflict check or because the request's context ended.
+	abortStageLate = "late"
+	// abortStageOutOfBand: this commit decided to proceed, but something else had already aborted
+	// the transaction (see abortDetailPreAborted). Kept apart from late so that an abort decided
+	// elsewhere, by a schema update, the idle-transaction reaper or a concurrent client Discard, is
+	// not read as contention.
+	abortStageOutOfBand = "out-of-band"
+)
+
+// markAborted records on commit()'s span that the transaction was aborted, at which stage, and with
+// which reason. The reason is the message returned to the caller, under the same attribute name the
+// Alpha uses on its "Commit status" event (CommitOverNetwork), so the two spans of one commit
+// agree.
+func markAborted(span trace.Span, stage, reason string) {
+	span.SetAttributes(
+		attribute.Bool("abort", true),
+		attribute.String("abortStage", stage),
+		attribute.String("abortReason", reason))
+}
 
 // Human-readable details, one per cause. Every message a client can receive for a server-decided
 // abort is declared here rather than at its call site, so the published surface is a single block:
@@ -478,8 +513,27 @@ func abortReason(code, detail string) string {
 	return code + ": " + msg
 }
 
-// conflictAbortReason returns the wire reason for an abort decided by hasConflict, distinguishing a
+// abortStatus returns the error commit() sends for a server-decided abort: a codes.Aborted status
+// whose message is the framed reason, with the category attached as an ErrorInfo detail when the
+// abort has one (x.AbortStatus). The Alpha and the clients read the category from that detail, so
+// it is passed in here and not read back out of the message: the category must not depend on how
+// the message is worded. The prefix on the message stays for an Alpha or a client that predates
+// the detail.
+func abortStatus(category, reason string) error {
+	return x.AbortStatus(category, reason).Err()
+}
+
+// conflictAbortCategory returns the category of an abort decided by hasConflict, distinguishing a
 // write-write conflict from a stale start timestamp. See isStaleStartTs for what "stale" means.
+func conflictAbortCategory(stale bool) string {
+	if stale {
+		return abortReasonStaleStartTs
+	}
+	return abortReasonConflict
+}
+
+// conflictAbortReason returns the wire reason for an abort decided by hasConflict, under the
+// category conflictAbortCategory gives it.
 func conflictAbortReason(stale bool) string {
 	if stale {
 		return abortReason(abortReasonStaleStartTs, abortDetailStaleStartTs)
@@ -487,27 +541,29 @@ func conflictAbortReason(stale bool) string {
 	return abortReason(abortReasonConflict, abortDetailConflict)
 }
 
-// lateAbortReason returns the wire reason for an abort decided after the commit timestamp was
-// leased, and false if nothing aborted the transaction. orcErr is Oracle.commit's verdict and ctxErr
-// is the request context's error, read after it. Two unrelated causes can abort here. An oracle
-// rejection takes precedence: the oracle would have aborted the transaction whatever the context
-// said, so that is the honest cause to report.
-func lateAbortReason(orcErr, ctxErr error) (string, bool) {
+// lateAbortReason returns the category and the wire reason for an abort decided after the commit
+// timestamp was leased, and false if nothing aborted the transaction. orcErr is Oracle.commit's
+// verdict and ctxErr is the request context's error, read after it. Two unrelated causes can abort
+// here. An oracle rejection takes precedence: the oracle would have aborted the transaction
+// whatever the context said, so that is the honest cause to report.
+func lateAbortReason(orcErr, ctxErr error) (category, reason string, aborted bool) {
 	switch {
 	case orcErr != nil:
 		// Oracle.commit re-runs the conflict check, and a start timestamp that went stale since the
 		// early check in commit() (a lease renewal or snapshot purge in between) is not a write-write
 		// conflict. Oracle.commit reports that case as errStaleStartTs so it can be told apart.
-		return conflictAbortReason(errors.Is(orcErr, errStaleStartTs)), true
+		stale := errors.Is(orcErr, errStaleStartTs)
+		return conflictAbortCategory(stale), conflictAbortReason(stale), true
 	case ctxErr != nil:
 		// The context was cancelled or timed out; no conflict occurred. No published category
 		// describes this, so report the context's own message with no category rather than claiming
 		// a conflict that did not happen. The gRPC status code stays codes.Aborted because the
 		// transaction genuinely did abort; switching to Canceled or DeadlineExceeded would change
 		// retry behaviour for clients that already treat Aborted as retryable.
-		return abortReason(abortReasonUncategorized, ctxErr.Error()), true
+		reason = abortReason(abortReasonUncategorized, ctxErr.Error())
+		return abortReasonUncategorized, reason, true
 	}
-	return "", false
+	return abortReasonUncategorized, "", false
 }
 
 // isStaleStartTs reports whether this transaction's start timestamp (src.StartTs) is below the
@@ -591,13 +647,13 @@ func (s *Server) commit(ctx context.Context, src *api.TxnContext) error {
 	// abortWithReason marks the transaction aborted, proposes it (advancing the watermark exactly as
 	// the previous code did), and then surfaces the categorized reason to the caller as a gRPC
 	// Aborted status. proposeTxn still runs identically — only the post-propose return changes.
-	abortWithReason := func(reason string) error {
-		span.SetAttributes(attribute.Bool("abort", true))
+	abortWithReason := func(category, reason string) error {
+		markAborted(span, abortStageEarly, reason)
 		src.Aborted = true
 		if err := s.proposeTxn(ctx, src); err != nil {
 			return err
 		}
-		return status.Error(codes.Aborted, reason)
+		return abortStatus(category, reason)
 	}
 
 	// Use the start timestamp to check if we have a conflict, before we need to assign a commit ts.
@@ -608,13 +664,13 @@ func (s *Server) commit(ctx context.Context, src *api.TxnContext) error {
 	stale := s.orc.isStaleStartTs(src)
 	s.orc.RUnlock()
 	if conflict {
-		return abortWithReason(conflictAbortReason(stale))
+		return abortWithReason(conflictAbortCategory(stale), conflictAbortReason(stale))
 	}
 
 	if reason, err := s.checkPreds(src.Preds); err != nil {
 		// checkPreds already builds a specific, human-readable message for each cause. Forward it
 		// instead of discarding it, tagged with whichever category that cause justifies.
-		return abortWithReason(abortReason(reason, err.Error()))
+		return abortWithReason(reason, abortReason(reason, err.Error()))
 	}
 
 	num := pb.Num{Val: 1, Type: pb.Num_TXN_TS}
@@ -631,9 +687,9 @@ func (s *Server) commit(ctx context.Context, src *api.TxnContext) error {
 
 	// Past this point the transaction already holds a commit timestamp, so an abort here is a "late"
 	// abort. See lateAbortReason for how its cause is reported.
-	reason, aborted := lateAbortReason(s.orc.commit(src), ctx.Err())
+	category, reason, aborted := lateAbortReason(s.orc.commit(src), ctx.Err())
 	if aborted {
-		span.SetAttributes(attribute.Bool("abort", true))
+		markAborted(span, abortStageLate, reason)
 		src.Aborted = true
 	}
 	// Propose txn should be used to set watermark as done.
@@ -641,7 +697,7 @@ func (s *Server) commit(ctx context.Context, src *api.TxnContext) error {
 		return err
 	}
 	if aborted {
-		return status.Error(codes.Aborted, reason)
+		return abortStatus(category, reason)
 	}
 	// proposeTxn sets src.Aborted when it finds no commit timestamp for this transaction, meaning
 	// something aborted it out of band while this commit was in flight: a TryAbort from a schema
@@ -651,9 +707,9 @@ func (s *Server) commit(ctx context.Context, src *api.TxnContext) error {
 	// abort entirely: CommitOverNetwork then sees tctx.Aborted with no error and falls through to a
 	// bare dgo.ErrAborted, so the caller learns nothing. Report it instead.
 	if src.Aborted {
-		span.SetAttributes(attribute.Bool("abort", true))
-		return status.Error(codes.Aborted,
-			abortReason(abortReasonUncategorized, abortDetailPreAborted))
+		reason = abortReason(abortReasonUncategorized, abortDetailPreAborted)
+		markAborted(span, abortStageOutOfBand, reason)
+		return abortStatus(abortReasonUncategorized, reason)
 	}
 	return nil
 }

@@ -74,7 +74,6 @@ func TestMetricTxnDiscards(t *testing.T) {
 }
 
 func TestMetricTxnAborts(t *testing.T) {
-	metricName := "dgraph_txn_aborts_total"
 	mt := `
     {
 	  set {
@@ -83,25 +82,62 @@ func TestMetricTxnAborts(t *testing.T) {
 	}
 	`
 
-	mr1, err := mutationWithTs(mutationInp{body: mt, typ: "application/rdf"})
-	require.NoError(t, err)
-	mr2, err := mutationWithTs(mutationInp{body: mt, typ: "application/rdf"})
-	require.NoError(t, err)
-	require.NoError(t, commitWithTs(mr1, false))
-	require.Error(t, commitWithTs(mr2, false))
+	// Two transactions write the same value and the second to commit loses, so the server aborts
+	// it for a write-write conflict.
+	conflict := func() {
+		mr1, err := mutationWithTs(mutationInp{body: mt, typ: "application/rdf"})
+		require.NoError(t, err)
+		mr2, err := mutationWithTs(mutationInp{body: mt, typ: "application/rdf"})
+		require.NoError(t, err)
+		require.NoError(t, commitWithTs(mr1, false))
+		require.Error(t, commitWithTs(mr2, false))
+	}
 
-	metrics := fetchMetrics(t, metricName)
+	conflict()
+	before := fetchTxnAbortsByReason(t)
+	require.Contains(t, before, "conflict", "the abort must be counted under its reason")
 
-	mr1, err = mutationWithTs(mutationInp{body: mt, typ: "application/rdf"})
-	require.NoError(t, err)
-	mr2, err = mutationWithTs(mutationInp{body: mt, typ: "application/rdf"})
-	require.NoError(t, err)
-	require.NoError(t, commitWithTs(mr1, false))
-	require.Error(t, commitWithTs(mr2, false))
+	conflict()
+	want := before["conflict"] + 1
+	var after map[string]int
+	for range 10 {
+		after = fetchTxnAbortsByReason(t)
+		if after["conflict"] == want {
+			break
+		}
+		time.Sleep(time.Second * 2)
+	}
+	require.Equal(t, want, after["conflict"])
+	require.NotContains(t, after, "", "every abort must be counted under a reason")
+}
 
-	require.NoError(t, retryableFetchMetrics(t, map[string]int{
-		metricName: metrics[metricName] + 1,
-	}))
+// fetchTxnAbortsByReason returns dgraph_txn_aborts_total split by its reason label. A series
+// without the label is returned under the empty string.
+func fetchTxnAbortsByReason(t *testing.T) map[string]int {
+	req, err := http.NewRequest("GET", addr+"/debug/prometheus_metrics", nil)
+	require.NoError(t, err)
+
+	_, body, _, err := runRequest(req)
+	require.NoError(t, err)
+
+	series := regexp.MustCompile(`^dgraph_txn_aborts_total(?:\{(.*)\})? (\S+)$`)
+	reasonLabel := regexp.MustCompile(`(?:^|,)reason="([^"]*)"`)
+	counts := make(map[string]int)
+	for _, line := range strings.Split(string(body), "\n") {
+		m := series.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		reason := ""
+		if r := reasonLabel.FindStringSubmatch(m[1]); r != nil {
+			reason = r[1]
+		}
+		// The exporter may print a large count in exponent form, so parse it as a float.
+		n, err := strconv.ParseFloat(m[2], 64)
+		require.NoError(t, err)
+		counts[reason] += int(n)
+	}
+	return counts
 }
 
 func retryableFetchMetrics(t *testing.T, expected map[string]int) error {

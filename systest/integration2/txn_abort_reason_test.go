@@ -9,12 +9,16 @@ package main
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -85,4 +89,26 @@ func TestStaleStartTsAbortReason(t *testing.T) {
 
 	require.True(t, strings.HasPrefix(st.Message(), "stale-startts: "),
 		"abort reason should be categorized as stale-startts; got %q", st.Message())
+	// The same category arrives as an ErrorInfo detail in the "dgraph.io" domain, where a client reads
+	// it without parsing the message.
+	var category string
+	for _, detail := range st.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == "dgraph.io" {
+			category = info.GetReason()
+		}
+	}
+	require.Equal(t, "stale-startts", category)
+
+	// The abort is recorded as well: the Alpha counts it under its reason.
+	httpPort, err := c.GetAlphaHttpPublicPort(0)
+	require.NoError(t, err)
+	metrics, err := http.Get("http://0.0.0.0:" + httpPort + "/debug/prometheus_metrics")
+	require.NoError(t, err)
+	defer func() { _ = metrics.Body.Close() }()
+	body, err := io.ReadAll(metrics.Body)
+	require.NoError(t, err)
+	counted := regexp.MustCompile(`(?m)^dgraph_txn_aborts_total\{reason="stale-startts"\} (\S+)$`).
+		FindStringSubmatch(string(body))
+	require.NotNil(t, counted, "txn_aborts_total must have a stale-startts series")
+	require.NotEqual(t, "0", counted[1])
 }

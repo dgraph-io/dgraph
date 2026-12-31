@@ -469,7 +469,8 @@ func mutationHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := x.AttachRequestIdentity(context.Background(), r)
 	resp, err := (&edgraph.Server{}).QueryNoGrpc(ctx, req)
 	if err != nil {
-		x.SetStatusWithData(w, x.ErrorInvalidRequest, err.Error())
+		// From the error, so that a commit-now abort also reports its category.
+		x.SetStatusWithDataFromError(w, x.ErrorInvalidRequest, err)
 		return
 	}
 	// Add cost to the header.
@@ -543,7 +544,8 @@ func commitHandler(w http.ResponseWriter, r *http.Request) {
 		response, err = handleCommit(ctx, startTs, hash, reqText)
 	}
 	if err != nil {
-		x.SetStatus(w, x.ErrorInvalidRequest, err.Error())
+		// From the error, so that an abort also reports its category.
+		x.SetStatusFromError(w, x.ErrorInvalidRequest, err)
 		return
 	}
 
