@@ -99,16 +99,24 @@ func TestStaleStartTsAbortReason(t *testing.T) {
 	}
 	require.Equal(t, "stale-startts", category)
 
-	// The abort is recorded as well: the Alpha counts it under its reason.
+	// The abort is recorded as well: the Alpha counts it under its reason. The Alpha queues the
+	// measurement, and a scrape does not wait for that queue, so poll until the count shows.
 	httpPort, err := c.GetAlphaHttpPublicPort(0)
 	require.NoError(t, err)
-	metrics, err := http.Get("http://0.0.0.0:" + httpPort + "/debug/prometheus_metrics")
-	require.NoError(t, err)
-	defer func() { _ = metrics.Body.Close() }()
-	body, err := io.ReadAll(metrics.Body)
-	require.NoError(t, err)
-	counted := regexp.MustCompile(`(?m)^dgraph_txn_aborts_total\{reason="stale-startts"\} (\S+)$`).
-		FindStringSubmatch(string(body))
-	require.NotNil(t, counted, "txn_aborts_total must have a stale-startts series")
-	require.NotEqual(t, "0", counted[1])
+	staleSeries := regexp.MustCompile(`(?m)^dgraph_txn_aborts_total\{reason="stale-startts"\} (\S+)$`)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		metrics, err := http.Get("http://0.0.0.0:" + httpPort + "/debug/prometheus_metrics")
+		if !assert.NoError(collect, err) {
+			return
+		}
+		body, err := io.ReadAll(metrics.Body)
+		_ = metrics.Body.Close()
+		if !assert.NoError(collect, err) {
+			return
+		}
+		counted := staleSeries.FindStringSubmatch(string(body))
+		if assert.NotNil(collect, counted, "txn_aborts_total must have a stale-startts series") {
+			assert.NotEqual(collect, "0", counted[1])
+		}
+	}, 20*time.Second, 200*time.Millisecond)
 }
