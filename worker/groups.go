@@ -21,6 +21,7 @@ import (
 	badgerpb "github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/conn"
+	"github.com/dgraph-io/dgraph/v25/hooks"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/raftwal"
 	"github.com/dgraph-io/dgraph/v25/schema"
@@ -422,16 +423,12 @@ func (g *groupi) BelongsToReadOnly(key string, ts uint64) (uint32, error) {
 
 	// We don't know about this tablet. Talk to dgraphzero to find out who is
 	// serving this tablet.
-	pl := g.connToZeroLeader()
-	zc := pb.NewZeroClient(pl.Get())
-
 	tablet = &pb.Tablet{
 		Predicate: key,
 		ReadOnly:  true,
 	}
-	out, err := zc.ShouldServe(g.Ctx(), tablet)
+	out, err := g.shouldServe(tablet)
 	if err != nil {
-		glog.Errorf("Error while ShouldServe grpc call %v", err)
 		return 0, err
 	}
 	if out.GetGroupId() == 0 {
@@ -457,13 +454,29 @@ func (g *groupi) ServesTablet(key string) (bool, error) {
 	return false, nil
 }
 
-func (g *groupi) sendTablet(tablet *pb.Tablet) (*pb.Tablet, error) {
+// shouldServe asks Zero which group serves the tablet. Embedded mode has no Zero, so it answers
+// as Zero would for a single group: reading an unknown predicate does not assign it.
+func (g *groupi) shouldServe(tablet *pb.Tablet) (*pb.Tablet, error) {
+	if hooks.IsEnabled() {
+		if _, err := schema.State().TypeOf(tablet.Predicate); err != nil && tablet.ReadOnly {
+			return &pb.Tablet{}, nil
+		}
+		return &pb.Tablet{GroupId: embeddedDefaultGroup, Predicate: tablet.Predicate}, nil
+	}
+
 	pl := g.connToZeroLeader()
 	zc := pb.NewZeroClient(pl.Get())
-
 	out, err := zc.ShouldServe(g.Ctx(), tablet)
 	if err != nil {
 		glog.Errorf("Error while ShouldServe grpc call %v", err)
+		return nil, err
+	}
+	return out, nil
+}
+
+func (g *groupi) sendTablet(tablet *pb.Tablet) (*pb.Tablet, error) {
+	out, err := g.shouldServe(tablet)
+	if err != nil {
 		return nil, err
 	}
 
