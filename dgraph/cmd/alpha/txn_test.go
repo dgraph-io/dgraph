@@ -10,8 +10,10 @@ package alpha
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -310,6 +313,8 @@ func TestConflictAbortReason(t *testing.T) {
 		"abort must keep codes.Aborted so existing clients still retry")
 	require.True(t, strings.HasPrefix(st.Message(), "conflict: "),
 		"abort reason should be categorized as conflict; got %q", st.Message())
+	// The category also arrives as an error detail, where a client reads it without parsing.
+	require.Equal(t, "conflict", abortCategoryDetail(t, err))
 }
 
 // TestPredicateMoveAbortReason proves the "predicate-move" category is surfaced on the
@@ -363,6 +368,327 @@ func TestPredicateMoveAbortReason(t *testing.T) {
 		"abort must keep codes.Aborted so existing clients still retry")
 	require.True(t, strings.HasPrefix(st.Message(), "predicate-move: "),
 		"abort reason should be categorized as predicate-move; got %q", st.Message())
+	require.Equal(t, "predicate-move", abortCategoryDetail(t, err))
+}
+
+// abortCategoryDetail returns the category a gRPC client reads from an abort without parsing its
+// message: the reason of the ErrorInfo detail in the "dgraph.io" domain, or "" when the status
+// carries no such detail. The domain is spelled out here, not taken from the server's constant,
+// because this is the name a client has to know.
+func abortCategoryDetail(t *testing.T, err error) string {
+	t.Helper()
+	for _, detail := range status.Convert(err).Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == "dgraph.io" {
+			require.Empty(t, info.GetMetadata(), "the detail carries only the category for now")
+			return info.GetReason()
+		}
+	}
+	return ""
+}
+
+// httpError is the error object the HTTP API returns in its "errors" array.
+type httpError struct {
+	Message    string                 `json:"message"`
+	Extensions map[string]interface{} `json:"extensions"`
+}
+
+// postForError sends a request that is expected to fail and returns the error the HTTP API reports.
+func postForError(t *testing.T, url, contentType, body string) httpError {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-Dgraph-AccessToken", token.getAccessJWTToken())
+	resp, err := (&http.Client{}).Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	var out struct {
+		Errors []httpError `json:"errors"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+	require.Len(t, out.Errors, 1, "the request was expected to fail")
+	return out.Errors[0]
+}
+
+// TestAbortErrorInfo covers the cases the tests above do not: an abort on the commit-now path,
+// which a different handler returns, an abort the server does not categorize, and both commit paths
+// over HTTP.
+func TestAbortErrorInfo(t *testing.T) {
+	require.NoError(t, dg.Alter(context.Background(), &api.Operation{DropAll: true}))
+
+	conn, err := grpc.NewClient(alphaSockAdd, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	raw := api.NewDgraphClient(conn)
+	ctx := metadata.NewOutgoingContext(context.Background(),
+		metadata.Pairs("accessJwt", hc.AccessJwt))
+
+	t.Run("commit now", func(t *testing.T) {
+		// The winner writes a name and stays open.
+		winner := dg.NewTxn()
+		assigned, err := winner.Mutate(context.Background(),
+			&api.Mutation{SetJson: []byte(`{"name": "Manish"}`)})
+		require.NoError(t, err)
+		require.Len(t, assigned.Uids, 1)
+		var uid string
+		for _, u := range assigned.Uids {
+			uid = u
+		}
+		write := &api.Mutation{SetJson: []byte(fmt.Sprintf(`{"uid": %q, "name": "Manish"}`, uid))}
+
+		// The loser opens a transaction with the same write, then the winner commits.
+		opened, err := raw.Query(ctx, &api.Request{Mutations: []*api.Mutation{write}})
+		require.NoError(t, err)
+		require.NoError(t, winner.Commit(context.Background()))
+
+		// The loser's next request asks to commit immediately, so the mutation and the commit are
+		// one call and the abort comes back from the query handler.
+		_, err = raw.Query(ctx, &api.Request{
+			StartTs:   opened.GetTxn().GetStartTs(),
+			Hash:      opened.GetTxn().GetHash(),
+			Mutations: []*api.Mutation{write},
+			CommitNow: true,
+		})
+		require.Error(t, err)
+
+		st := status.Convert(err)
+		require.Equal(t, codes.Aborted, st.Code())
+		require.True(t, strings.HasPrefix(st.Message(), "conflict: "), "got %q", st.Message())
+		require.Equal(t, "conflict", abortCategoryDetail(t, err))
+
+		// The same request in a new transaction commits.
+		_, err = raw.Query(ctx, &api.Request{Mutations: []*api.Mutation{write}, CommitNow: true})
+		require.NoError(t, err)
+	})
+
+	t.Run("no category", func(t *testing.T) {
+		txn := dg.NewTxn()
+		resp, err := txn.Mutate(context.Background(),
+			&api.Mutation{SetJson: []byte(`{"name": "Alice"}`)})
+		require.NoError(t, err)
+
+		// Claim a predicate that no group serves. Zero aborts the commit, and no published
+		// category describes that cause, so the message has no prefix.
+		tc := resp.GetTxn()
+		require.NotEmpty(t, tc.GetPreds(), "mutation response must carry predicate keys")
+		for i, p := range tc.Preds {
+			tc.Preds[i] = p + "_served_by_no_group"
+		}
+		tc.Keys = nil
+
+		_, err = raw.CommitOrAbort(ctx, tc)
+		require.Error(t, err)
+
+		st := status.Convert(err)
+		require.Equal(t, codes.Aborted, st.Code())
+		require.True(t, strings.HasPrefix(st.Message(), "Transaction has been aborted. Please retry"),
+			"an uncategorized abort must carry no prefix; got %q", st.Message())
+		require.Empty(t, abortCategoryDetail(t, err),
+			"with no category there is no detail, and the client falls back to the message")
+	})
+
+	// Over HTTP the error is a JSON object. Its message is the gRPC error text, so the category is
+	// not at the start of it; the extensions name it directly.
+	const rdf = `{ set { <0x71> <name> "Bob" . } }`
+	wantExtensions := map[string]interface{}{
+		"code":   "ErrorInvalidRequest",
+		"reason": "conflict",
+		"domain": "dgraph.io",
+	}
+	// openLoser returns a transaction that has written the value and will lose: another
+	// transaction writes the same value after it started and commits first.
+	openLoser := func(t *testing.T) mutationResponse {
+		loser, err := mutationWithTs(mutationInp{body: rdf, typ: "application/rdf"})
+		require.NoError(t, err)
+		winner, err := mutationWithTs(mutationInp{body: rdf, typ: "application/rdf"})
+		require.NoError(t, err)
+		require.NoError(t, commitWithTs(winner, false))
+		return loser
+	}
+	txnURL := func(path string, mr mutationResponse) string {
+		return fmt.Sprintf("%s%s?startTs=%d&hash=%s", addr, path, mr.startTs, mr.hash)
+	}
+
+	t.Run("http commit", func(t *testing.T) {
+		loser := openLoser(t)
+		body, err := json.Marshal(map[string]interface{}{"keys": loser.keys, "preds": loser.preds})
+		require.NoError(t, err)
+
+		got := postForError(t, txnURL("/commit", loser), "application/json", string(body))
+		require.Contains(t, got.Message, "conflict: Transaction has been aborted. Please retry")
+		require.Equal(t, wantExtensions, got.Extensions)
+	})
+
+	t.Run("http commit now", func(t *testing.T) {
+		loser := openLoser(t)
+
+		got := postForError(t, txnURL("/mutate", loser)+"&commitNow=true", "application/rdf", rdf)
+		require.Contains(t, got.Message, "conflict: Transaction has been aborted. Please retry")
+		require.Equal(t, wantExtensions, got.Extensions)
+	})
+
+	t.Run("http error that is not an abort", func(t *testing.T) {
+		got := postForError(t, addr+"/commit", "application/json", `{}`)
+		require.Equal(t, map[string]interface{}{"code": "ErrorInvalidRequest"}, got.Extensions,
+			"only an abort with a category adds to extensions")
+	})
+}
+
+// TestEveryAbortCauseIsReportedAndCounted drives each cause of a server-decided abort that can be
+// produced on demand against the live cluster. For each one it checks what the client receives (the
+// status, the message and the error detail) and that txn_aborts_total counts exactly one more abort
+// under the reason for that cause, so an abort that fires is also recorded.
+//
+// The causes that depend on timing are not here: a predicate move in flight, a conflict or a stale
+// start timestamp found only after the commit timestamp was leased, and a request whose context
+// ended. Their category selection is covered by the unit tests in dgraph/cmd/zero.
+func TestEveryAbortCauseIsReportedAndCounted(t *testing.T) {
+	const legacy = "Transaction has been aborted. Please retry"
+	require.NoError(t, dg.Alter(context.Background(), &api.Operation{DropAll: true}))
+
+	conn, err := grpc.NewClient(alphaSockAdd, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	raw := api.NewDgraphClient(conn)
+	ctx := metadata.NewOutgoingContext(context.Background(),
+		metadata.Pairs("accessJwt", hc.AccessJwt))
+
+	// open returns the context of a transaction that has written one name and is still open.
+	open := func(t *testing.T) *api.TxnContext {
+		resp, err := dg.NewTxn().Mutate(context.Background(),
+			&api.Mutation{SetJson: []byte(`{"name": "Alice"}`)})
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.GetTxn().GetPreds(), "mutation response must carry predicate keys")
+		return resp.GetTxn()
+	}
+	// withPreds returns an open transaction whose predicate keys were rewritten, with its conflict
+	// keys dropped so that the commit reaches the predicate check in Zero.
+	withPreds := func(rewrite func(pred string) string) func(*testing.T) *api.TxnContext {
+		return func(t *testing.T) *api.TxnContext {
+			tc := open(t)
+			for i, p := range tc.Preds {
+				tc.Preds[i] = rewrite(p)
+			}
+			tc.Keys = nil
+			return tc
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		// prepare returns the context of a transaction whose commit the server must abort.
+		prepare func(t *testing.T) *api.TxnContext
+		// wantCategory is the published category; empty means the server reports none, the client
+		// falls back to "unknown", and the abort is counted under that.
+		wantCategory string
+		// wantDetail is a part of the message that names this cause and no other.
+		wantDetail string
+	}{
+		{
+			name: "write-write conflict",
+			prepare: func(t *testing.T) *api.TxnContext {
+				winner := dg.NewTxn()
+				assigned, err := winner.Mutate(context.Background(),
+					&api.Mutation{SetJson: []byte(`{"name": "Manish"}`)})
+				require.NoError(t, err)
+				require.Len(t, assigned.Uids, 1)
+				var uid string
+				for _, u := range assigned.Uids {
+					uid = u
+				}
+				loser, err := dg.NewTxn().Mutate(context.Background(), &api.Mutation{
+					SetJson: []byte(fmt.Sprintf(`{"uid": %q, "name": "Manish"}`, uid))})
+				require.NoError(t, err)
+				require.NoError(t, winner.Commit(context.Background()))
+				return loser.GetTxn()
+			},
+			wantCategory: "conflict",
+			wantDetail:   "Another transaction committed to one of the same keys",
+		},
+		{
+			// The key claims a group that does not serve the predicate, which is what a commit sees
+			// when the predicate finished moving while the transaction was open.
+			name: "predicate moved to another group",
+			prepare: withPreds(func(p string) string {
+				return "100" + p[strings.IndexByte(p, '-'):]
+			}),
+			wantCategory: "predicate-move",
+			wantDetail:   "Mutation done in group: 100.",
+		},
+		{
+			name:       "predicate served by no group",
+			prepare:    withPreds(func(p string) string { return p + "_served_by_no_group" }),
+			wantDetail: "_served_by_no_group is nil",
+		},
+		{
+			name:       "malformed predicate key, no group separator",
+			prepare:    withPreds(func(string) string { return "nogroupseparator" }),
+			wantDetail: "Unable to find group id in nogroupseparator",
+		},
+		{
+			name: "malformed predicate key, group id is not a number",
+			prepare: withPreds(func(p string) string {
+				return "notanumber" + p[strings.IndexByte(p, '-'):]
+			}),
+			wantDetail: "unable to parse group id from notanumber-",
+		},
+		{
+			// A schema change on a predicate cancels the transactions that have written to it, and
+			// fails with a request to retry until they are gone. The commit that follows finds the
+			// transaction already aborted.
+			name: "aborted out of band by a schema change",
+			prepare: func(t *testing.T) *api.TxnContext {
+				pending := open(t)
+				require.Eventually(t, func() bool {
+					return dg.Alter(context.Background(),
+						&api.Operation{Schema: `name: string @index(term) .`}) == nil
+				}, 30*time.Second, 200*time.Millisecond, "the schema change never went through")
+				return pending
+			},
+			wantDetail: "It was already aborted before this commit was decided",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantReason := tc.wantCategory
+			if wantReason == "" {
+				wantReason = "unknown"
+			}
+			pending := tc.prepare(t)
+			before := fetchTxnAbortsByReason(t)
+
+			_, err := raw.CommitOrAbort(ctx, pending)
+			require.Error(t, err)
+			st := status.Convert(err)
+			require.Equal(t, codes.Aborted, st.Code())
+			require.Contains(t, st.Message(), legacy)
+			require.Contains(t, st.Message(), tc.wantDetail)
+			if tc.wantCategory == "" {
+				require.True(t, strings.HasPrefix(st.Message(), legacy),
+					"an uncategorized abort must carry no prefix; got %q", st.Message())
+			} else {
+				require.True(t, strings.HasPrefix(st.Message(), tc.wantCategory+": "),
+					"got %q", st.Message())
+			}
+			require.Equal(t, tc.wantCategory, abortCategoryDetail(t, err))
+
+			// The abort is recorded: one more under its reason, and no change anywhere else.
+			want := make(map[string]int, len(before)+1)
+			for reason, n := range before {
+				want[reason] = n
+			}
+			want[wantReason]++
+			var after map[string]int
+			for range 10 {
+				after = fetchTxnAbortsByReason(t)
+				if after[wantReason] == want[wantReason] {
+					break
+				}
+				time.Sleep(time.Second * 2)
+			}
+			require.Equal(t, want, after)
+		})
+	}
 }
 
 func TestConflictTimeout(t *testing.T) {

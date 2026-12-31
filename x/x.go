@@ -340,10 +340,33 @@ func (gqlErr *GqlError) WithPath(path []interface{}) *GqlError {
 // SetStatus sets the error code, message and the newly assigned uids
 // in the http response.
 func SetStatus(w http.ResponseWriter, code, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	var qr queryRes
+	writeErrorStatus(w, code, msg, statusExtensions(code, nil))
+}
+
+// SetStatusFromError is SetStatus for an error value: it writes err's message under the given code.
+// When err is a server-decided transaction abort that carries a category (AbortErrorInfo), the
+// category and its domain are also written to the error's extensions as "reason" and "domain", the
+// names the gRPC error detail uses, so an HTTP client can read why the transaction aborted without
+// parsing the message.
+func SetStatusFromError(w http.ResponseWriter, code string, err error) {
+	writeErrorStatus(w, code, err.Error(), statusExtensions(code, err))
+}
+
+// statusExtensions returns the extensions of an error response: its code, and for an abort that
+// carries a category, the reason and domain of that category.
+func statusExtensions(code string, err error) map[string]interface{} {
 	ext := make(map[string]interface{})
 	ext["code"] = code
+	if info := AbortErrorInfo(err); info != nil {
+		ext["reason"] = info.GetReason()
+		ext["domain"] = info.GetDomain()
+	}
+	return ext
+}
+
+func writeErrorStatus(w http.ResponseWriter, code, msg string, ext map[string]interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	var qr queryRes
 	qr.Errors = append(qr.Errors, &GqlError{Message: msg, Extensions: ext})
 	if js, err := json.Marshal(qr); err == nil {
 		if _, err := w.Write(js); err != nil {
@@ -397,9 +420,17 @@ type QueryResWithData struct {
 // In case an error was encountered after the query execution started, we have to return data
 // key with null value according to GraphQL spec.
 func SetStatusWithData(w http.ResponseWriter, code, msg string) {
+	writeErrorStatusWithData(w, msg, statusExtensions(code, nil))
+}
+
+// SetStatusWithDataFromError is SetStatusWithData for an error value. Like SetStatusFromError, it
+// adds the category of a server-decided transaction abort to the error's extensions.
+func SetStatusWithDataFromError(w http.ResponseWriter, code string, err error) {
+	writeErrorStatusWithData(w, err.Error(), statusExtensions(code, err))
+}
+
+func writeErrorStatusWithData(w http.ResponseWriter, msg string, ext map[string]interface{}) {
 	var qr QueryResWithData
-	ext := make(map[string]interface{})
-	ext["code"] = code
 	qr.Errors = append(qr.Errors, &GqlError{Message: msg, Extensions: ext})
 	// This would ensure that data key is present with value null.
 	if js, err := json.Marshal(qr); err == nil {

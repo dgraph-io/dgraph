@@ -17,6 +17,7 @@ import (
 	"github.com/golang/glog"
 	"github.com/pkg/errors"
 	ostats "go.opencensus.io/stats"
+	"go.opencensus.io/tag"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -867,7 +868,17 @@ func CommitOverNetwork(ctx context.Context, tc *api.TxnContext) (uint64, error) 
 				attribute.Bool("committed", false),
 				attribute.String("abortReason", st.Message())))
 			if !clientDiscard {
-				ostats.Record(ctx, x.TxnAborts.M(1))
+				recordTxnAbort(ctx, x.AbortCategory(st))
+			}
+			// The category reaches the client as an error detail, so that it need not parse the
+			// message. A current Zero attaches the detail and st comes back as it is. A Zero from
+			// before the detail sends only the prefix on the message, and the detail is built from
+			// that here; so is nothing at all for an abort with no category. Every commit returns
+			// through here. The gRPC handlers and the HTTP /commit and /mutate handlers pass the
+			// detail on to the client; the GraphQL layer reports the error in its own form, which
+			// does not carry it.
+			if detailed := x.WithAbortErrorInfo(st); detailed != st {
+				err = detailed.Err()
 			}
 			return 0, err
 		}
@@ -881,12 +892,24 @@ func CommitOverNetwork(ctx context.Context, tc *api.TxnContext) (uint64, error) 
 
 	if tctx.Aborted || tctx.CommitTs == 0 {
 		if !clientDiscard {
-			ostats.Record(ctx, x.TxnAborts.M(1))
+			// An abort that arrives without an error carries no reason. A Zero with abort reasons
+			// always returns one, so this is a Zero from before them (a rolling upgrade) or an
+			// embedded ZeroHooks implementation that reports aborts this way.
+			recordTxnAbort(ctx, x.AbortReasonUnknown)
 		}
 		return 0, dgo.ErrAborted
 	}
 	ostats.Record(ctx, x.TxnCommits.M(1))
 	return tctx.CommitTs, nil
+}
+
+// recordTxnAbort counts one server-decided abort in txn_aborts_total under the given reason, which
+// must be one of the x.AbortReason* categories. The label takes its value from that fixed set and
+// never from the abort message itself, so it cannot grow a time series per predicate name.
+func recordTxnAbort(ctx context.Context, reason string) {
+	// RecordWithTags fails only if the tag value is invalid, and the categories are constants.
+	_ = ostats.RecordWithTags(ctx,
+		[]tag.Mutator{tag.Upsert(x.KeyReason, reason)}, x.TxnAborts.M(1))
 }
 
 func (w *grpcWorker) proposeAndWait(ctx context.Context, txnCtx *api.TxnContext,

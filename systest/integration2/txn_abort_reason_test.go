@@ -9,12 +9,16 @@ package main
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -85,4 +89,34 @@ func TestStaleStartTsAbortReason(t *testing.T) {
 
 	require.True(t, strings.HasPrefix(st.Message(), "stale-startts: "),
 		"abort reason should be categorized as stale-startts; got %q", st.Message())
+	// The same category arrives as an ErrorInfo detail in the "dgraph.io" domain, where a client reads
+	// it without parsing the message.
+	var category string
+	for _, detail := range st.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == "dgraph.io" {
+			category = info.GetReason()
+		}
+	}
+	require.Equal(t, "stale-startts", category)
+
+	// The abort is recorded as well: the Alpha counts it under its reason. The Alpha queues the
+	// measurement, and a scrape does not wait for that queue, so poll until the count shows.
+	httpPort, err := c.GetAlphaHttpPublicPort(0)
+	require.NoError(t, err)
+	staleSeries := regexp.MustCompile(`(?m)^dgraph_txn_aborts_total\{reason="stale-startts"\} (\S+)$`)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		metrics, err := http.Get("http://0.0.0.0:" + httpPort + "/debug/prometheus_metrics")
+		if !assert.NoError(collect, err) {
+			return
+		}
+		body, err := io.ReadAll(metrics.Body)
+		_ = metrics.Body.Close()
+		if !assert.NoError(collect, err) {
+			return
+		}
+		counted := staleSeries.FindStringSubmatch(string(body))
+		if assert.NotNil(collect, counted, "txn_aborts_total must have a stale-startts series") {
+			assert.NotEqual(collect, "0", counted[1])
+		}
+	}, 20*time.Second, 200*time.Millisecond)
 }
