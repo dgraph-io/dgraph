@@ -34,6 +34,10 @@ func TestEmbeddedUnknownPredicate(t *testing.T) {
 		hooks.Disable()
 		posting.Cleanup()
 		pstore, gr = oldStore, oldGroups
+		if oldStore != nil {
+			posting.Init(oldStore, 0, false)
+			schema.Init(oldStore)
+		}
 		require.NoError(t, ps.Close())
 	}()
 
