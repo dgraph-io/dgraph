@@ -123,8 +123,9 @@ func (n *node) startTaskAtTs(id op, ts uint64) (*z.Closer, error) {
 		n.opsLock.Unlock()
 		glog.Infof("Operation completed with id: %s", id)
 
-		// Resume rollups if another operation is being stopped.
-		if id != opRollup {
+		// Resume rollups if another operation is being stopped. An embedded node has no closer
+		// to stop them on shutdown and no source of rollup timestamps, so it never runs them.
+		if id != opRollup && n.closer != nil {
 			time.Sleep(10 * time.Second) // Wait for 10s to start rollup operation.
 			// If any other operation is running, this would error out. This error can
 			// be safely ignored because rollups will resume once that other task is done.

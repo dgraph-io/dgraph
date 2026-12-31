@@ -7,6 +7,8 @@ package worker
 
 import (
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -24,4 +26,23 @@ func TestEmbeddedInitResetsOracle(t *testing.T) {
 	posting.Oracle().ProcessDelta(&pb.OracleDelta{MaxAssigned: oldTs + 100})
 	InitForLite(nil)
 	require.Zero(t, posting.Oracle().MaxAssigned())
+}
+
+// Embedded mode has no timestamp source for rollups and nothing to stop them. A rollup started
+// after indexing would block forever, and so would the next index build that waits for it.
+func TestEmbeddedNodeDoesNotStartRollups(t *testing.T) {
+	oldNode, oldStore := gr.Node, pstore
+	defer func() { gr.Node, pstore = oldNode, oldStore }()
+
+	synctest.Test(t, func(t *testing.T) {
+		InitForLite(nil)
+		n := groups().Node
+		closer, err := n.startTask(opIndexing)
+		require.NoError(t, err)
+		require.True(t, n.isRunningTask(opIndexing))
+
+		closer.Done()
+		time.Sleep(11 * time.Second)
+		require.Empty(t, GetOngoingTasks())
+	})
 }
