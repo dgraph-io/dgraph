@@ -217,6 +217,14 @@ func (o *oracle) init() {
 	o.pendingTxns = make(map[uint64]*Txn)
 }
 
+// Reset forgets every timestamp and pending transaction, so that a process can open another store.
+func (o *oracle) Reset() {
+	o.Lock()
+	defer o.Unlock()
+	o.init()
+	atomic.StoreUint64(&o.maxAssigned, 0)
+}
+
 func (o *oracle) RegisterStartTs(ts uint64) *Txn {
 	o.Lock()
 	defer o.Unlock()

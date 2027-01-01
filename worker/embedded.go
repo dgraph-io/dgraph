@@ -12,14 +12,17 @@ import (
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/dgraph/v25/conn"
+	"github.com/dgraph-io/dgraph/v25/posting"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/schema"
 )
 
 func InitForLite(ps *badger.DB) {
 	pstore = ps
+	// Index builds use the oracle's latest timestamp, which must not come from an earlier store.
+	posting.Oracle().Reset()
 	groups().state = &pb.MembershipState{}
-	groups().Node = &node{Node: &conn.Node{Id: 1}}
+	groups().Node = &node{Node: &conn.Node{Id: 1}, ops: make(map[op]operation)}
 	groups().gid = 1
 }
 
