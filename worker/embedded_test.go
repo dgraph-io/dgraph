@@ -34,6 +34,12 @@ func TestEmbeddedNodeDoesNotStartRollups(t *testing.T) {
 	oldNode, oldStore := gr.Node, pstore
 	defer func() { gr.Node, pstore = oldNode, oldStore }()
 
+	// A running rollup stops the fake clock, so a real timer has to end the test.
+	watchdog := time.AfterFunc(10*time.Second, func() {
+		panic("embedded mode started a rollup after indexing")
+	})
+	defer watchdog.Stop()
+
 	synctest.Test(t, func(t *testing.T) {
 		InitForLite(nil)
 		n := groups().Node
