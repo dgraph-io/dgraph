@@ -480,25 +480,37 @@ func (s *Server) RemoveNode(ctx context.Context, req *pb.RemoveNodeRequest) (*pb
 	if req.GroupId == 0 {
 		return nil, s.Node.ProposePeerRemoval(ctx, req.NodeId)
 	}
+	if err := s.checkNodeRemoval(req); err != nil {
+		return nil, err
+	}
 	zp := &pb.ZeroProposal{}
 	zp.Member = &pb.Member{Id: req.NodeId, GroupId: req.GroupId, AmDead: true}
-	if _, ok := s.state.Groups[req.GroupId]; !ok {
-		return nil, errors.Errorf("No group with groupId %d found", req.GroupId)
-	}
-	if _, ok := s.state.Groups[req.GroupId].Members[req.NodeId]; !ok {
-		return nil, errors.Errorf("No node with nodeId %d found in group %d", req.NodeId,
-			req.GroupId)
-	}
-	if len(s.state.Groups[req.GroupId].Members) == 1 && len(s.state.Groups[req.GroupId].
-		Tablets) > 0 {
-		return nil, errors.Errorf("Move all tablets from group %d before removing the last node",
-			req.GroupId)
-	}
 	if err := s.Node.proposeAndWait(ctx, zp); err != nil {
 		return nil, err
 	}
 
 	return &pb.Status{}, nil
+}
+
+// checkNodeRemoval checks that the node in req can be removed from its group.
+// It holds the read lock, because applying Raft proposals changes s.state
+// under the write lock.
+func (s *Server) checkNodeRemoval(req *pb.RemoveNodeRequest) error {
+	s.RLock()
+	defer s.RUnlock()
+	group, ok := s.state.Groups[req.GroupId]
+	if !ok {
+		return errors.Errorf("No group with groupId %d found", req.GroupId)
+	}
+	if _, ok := group.Members[req.NodeId]; !ok {
+		return errors.Errorf("No node with nodeId %d found in group %d", req.NodeId,
+			req.GroupId)
+	}
+	if len(group.Members) == 1 && len(group.Tablets) > 0 {
+		return errors.Errorf("Move all tablets from group %d before removing the last node",
+			req.GroupId)
+	}
+	return nil
 }
 
 // Connect is used by Alpha nodes to connect the very first time with group zero.
