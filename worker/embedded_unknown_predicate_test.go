@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dgraph-io/badger/v4"
-	"github.com/dgraph-io/dgraph/v25/hooks"
 	"github.com/dgraph-io/dgraph/v25/posting"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/schema"
@@ -30,9 +29,7 @@ func TestEmbeddedUnknownPredicate(t *testing.T) {
 	InitForLite(ps)
 	schema.Init(ps)
 	posting.Init(ps, 0, false)
-	hooks.Enable(&hooks.Config{ZeroHooks: hooks.ZeroHooksFns{}})
 	defer func() {
-		hooks.Disable()
 		posting.Cleanup()
 		pstore, gr = oldStore, oldGroups
 		if oldStore != nil {

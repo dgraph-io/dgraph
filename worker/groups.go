@@ -21,7 +21,6 @@ import (
 	badgerpb "github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgraph-io/dgraph/v25/conn"
-	"github.com/dgraph-io/dgraph/v25/hooks"
 	"github.com/dgraph-io/dgraph/v25/protos/pb"
 	"github.com/dgraph-io/dgraph/v25/raftwal"
 	"github.com/dgraph-io/dgraph/v25/schema"
@@ -454,10 +453,10 @@ func (g *groupi) ServesTablet(key string) (bool, error) {
 	return false, nil
 }
 
-// shouldServe asks Zero which group serves the tablet. Embedded mode has no Zero, so it answers
-// as Zero would for a single group: reading an unknown predicate does not assign it.
+// shouldServe asks Zero which group serves the tablet. Only embedded mode has no Zero address. It
+// answers as Zero would for a single group: reading an unknown predicate does not assign it.
 func (g *groupi) shouldServe(tablet *pb.Tablet) (*pb.Tablet, error) {
-	if hooks.IsEnabled() {
+	if len(x.WorkerConfig.ZeroAddr) == 0 {
 		if _, err := schema.State().TypeOf(tablet.Predicate); err != nil && tablet.ReadOnly {
 			return &pb.Tablet{}, nil
 		}
