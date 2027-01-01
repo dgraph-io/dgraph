@@ -8,6 +8,7 @@ package worker
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -41,7 +42,9 @@ func TestEmbeddedUnknownPredicate(t *testing.T) {
 		require.NoError(t, ps.Close())
 	}()
 
-	ctx := context.Background()
+	// A read sent to the wrong group retries until its context ends.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	unknown := x.AttrInRootNamespace("unknown")
 	known := x.AttrInRootNamespace("known")
 	require.NoError(t, schema.ParseBytes([]byte(`known: string .`), 1))
