@@ -257,7 +257,8 @@ func setupClientAuth(authType string) (tls.ClientAuthType, error) {
 }
 
 // TLSBaseConfig returns a *tls.Config with the base set of security
-// requirements (minimum TLS v1.2 and set of cipher suites)
+// requirements (minimum TLS v1.2 and set of cipher suites). All the cipher
+// suites have forward secrecy, RFC 10015 forbids RSA key exchange.
 func TLSBaseConfig() *tls.Config {
 	tlsCfg := new(tls.Config)
 	tlsCfg.MinVersion = tls.VersionTLS12
@@ -272,9 +273,6 @@ func TLSBaseConfig() *tls.Config {
 		tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
 		tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
 		tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-		tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_RSA_WITH_AES_256_CBC_SHA,
 	}
 	return tlsCfg
 }

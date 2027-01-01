@@ -19,6 +19,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTLSBaseConfigRefusesRSAKeyExchange(t *testing.T) {
+	ts := httptest.NewUnstartedServer(nil)
+	ts.TLS = TLSBaseConfig()
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	dial := func(suite uint16) error {
+		conn, err := tls.Dial("tcp", ts.Listener.Addr().String(), &tls.Config{
+			InsecureSkipVerify: true,
+			MaxVersion:         tls.VersionTLS12,
+			CipherSuites:       []uint16{suite},
+		})
+		if err == nil {
+			conn.Close()
+		}
+		return err
+	}
+	require.NoError(t, dial(tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))
+	require.Error(t, dial(tls.TLS_RSA_WITH_AES_128_GCM_SHA256))
+	require.Error(t, dial(tls.TLS_RSA_WITH_AES_256_GCM_SHA384))
+	require.Error(t, dial(tls.TLS_RSA_WITH_AES_256_CBC_SHA))
+}
+
 func TestPlaintextServesOnlyHealthUnderTLS(t *testing.T) {
 	ts := httptest.NewTLSServer(nil)
 	tlsCfg := &tls.Config{Certificates: ts.TLS.Certificates}
