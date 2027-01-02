@@ -17,8 +17,8 @@
 
 ## Getting Started
 
-- Read the [Getting Started Guide](https://dgraph.io/docs/get-started/)
-- [Take the Dgraph tour](https://dgraph.io/tour/)
+- Read the [Getting Started Guide](https://docs.dgraph.io/learn/data-engineer/get-started-with-dgraph/)
+- [Take the Dgraph tour](https://docs.dgraph.io/learn/tour)
 
 ## Setting Up the Development Environment
 
