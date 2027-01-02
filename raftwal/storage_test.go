@@ -23,9 +23,11 @@ package raftwal
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -558,4 +560,109 @@ func TestStorageBig(t *testing.T) {
 	}
 	t.Run("without encryption", func(t *testing.T) { test(t, nil) })
 	t.Run("with encryption", func(t *testing.T) { test(t, []byte("badger16byteskey")) })
+}
+
+func TestStorageCreateSnapshotSyncsMetaBeforeDeletingLogFiles(t *testing.T) {
+	t.Run("syncs wal.meta before deleting superseded log files", func(t *testing.T) {
+		dir := t.TempDir()
+		ds := Init(dir)
+
+		const totalEntries = uint64(maxNumEntries + 10)
+		const snapIdx = uint64(maxNumEntries + 5)
+
+		ents := make([]raftpb.Entry, totalEntries)
+		for i := range ents {
+			idx := uint64(i + 1)
+			ents[i] = raftpb.Entry{Term: 1, Index: idx, Data: []byte("an entry")}
+		}
+		require.NoError(t, ds.Save(
+			&raftpb.HardState{Term: 1, Commit: totalEntries},
+			ents,
+			&raftpb.Snapshot{},
+		))
+		require.NoError(t, ds.Sync())
+
+		oldWalPath := filepath.Join(dir, "00001.wal")
+		require.FileExists(t, oldWalPath)
+		require.Equal(t, 1, ds.NumLogFiles())
+
+		var syncCalls int
+		var sawSnapIdxDuringSync uint64
+		var oldWalExistedDuringSync bool
+		ds.syncMetaFn = func() error {
+			syncCalls++
+			sawSnapIdxDuringSync = ds.meta.Uint(SnapshotIndex)
+			_, statErr := os.Stat(oldWalPath)
+			oldWalExistedDuringSync = statErr == nil
+			return ds.meta.Sync()
+		}
+
+		cs := &raftpb.ConfState{Voters: []uint64{1}}
+		require.NoError(t, ds.CreateSnapshot(snapIdx, cs, []byte("state")))
+
+		require.Equal(t, 1, syncCalls, "CreateSnapshot must sync wal.meta")
+		require.Equal(t, snapIdx, sawSnapIdxDuringSync, "snapshot must be written to wal.meta before syncing")
+		require.True(t, oldWalExistedDuringSync, "superseded WAL files must still exist until wal.meta sync completes")
+		require.NoFileExists(t, oldWalPath)
+		require.Equal(t, 0, ds.NumLogFiles())
+
+		reopened := Init(dir)
+		snap, err := reopened.Snapshot()
+		require.NoError(t, err)
+		require.Equal(t, snapIdx, snap.Metadata.Index)
+		require.Equal(t, []uint64{1}, snap.Metadata.ConfState.Voters)
+		first, err := reopened.FirstIndex()
+		require.NoError(t, err)
+		require.Equal(t, snapIdx+1, first)
+		last, err := reopened.LastIndex()
+		require.NoError(t, err)
+		require.Equal(t, totalEntries, last)
+	})
+
+	t.Run("preserves superseded log files on sync error and allows retry", func(t *testing.T) {
+		dir := t.TempDir()
+		ds := Init(dir)
+
+		const totalEntries = uint64(maxNumEntries + 10)
+		const snapIdx = uint64(maxNumEntries + 5)
+
+		ents := make([]raftpb.Entry, totalEntries)
+		for i := range ents {
+			idx := uint64(i + 1)
+			ents[i] = raftpb.Entry{Term: 1, Index: idx, Data: []byte("an entry")}
+		}
+		require.NoError(t, ds.Save(
+			&raftpb.HardState{Term: 1, Commit: totalEntries},
+			ents,
+			&raftpb.Snapshot{},
+		))
+
+		oldWalPath := filepath.Join(dir, "00001.wal")
+		require.FileExists(t, oldWalPath)
+		require.Equal(t, 1, ds.NumLogFiles())
+
+		syncErr := errors.New("injected msync failure")
+		failNext := true
+		ds.syncMetaFn = func() error {
+			if failNext {
+				failNext = false
+				return syncErr
+			}
+			return ds.meta.Sync()
+		}
+
+		cs := &raftpb.ConfState{Voters: []uint64{1}}
+		err := ds.CreateSnapshot(snapIdx, cs, []byte("state"))
+		require.ErrorIs(t, err, syncErr)
+		require.FileExists(t, oldWalPath, "WAL files must not be deleted when wal.meta sync fails")
+		require.Equal(t, 1, ds.NumLogFiles())
+
+		// Retrying the same snapshot index after a transient sync failure must succeed and prune.
+		require.NoError(t, ds.CreateSnapshot(snapIdx, cs, []byte("state")))
+		require.NoFileExists(t, oldWalPath)
+		require.Equal(t, 0, ds.NumLogFiles())
+
+		// Once synced and pruned, repeating the same index must still return ErrSnapOutOfDate.
+		require.ErrorIs(t, ds.CreateSnapshot(snapIdx, cs, []byte("state")), raft.ErrSnapOutOfDate)
+	})
 }
