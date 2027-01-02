@@ -59,9 +59,18 @@ import (
 type DiskStorage struct {
 	dir string
 
-	meta *metaFile
-	wal  *wal
-	lock sync.Mutex
+	meta            *metaFile
+	wal             *wal
+	lock            sync.Mutex
+	pendingSnapSync uint64
+	syncMetaFn      func() error
+}
+
+func (w *DiskStorage) syncMeta() error {
+	if w.syncMetaFn != nil {
+		return w.syncMetaFn()
+	}
+	return w.meta.Sync()
 }
 
 // Init initializes an instance of DiskStorage without encryption.
@@ -271,7 +280,7 @@ func (w *DiskStorage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte
 	defer w.lock.Unlock()
 
 	first := w.firstIndex()
-	if i < first {
+	if i < first && i != w.pendingSnapSync {
 		glog.Errorf("i=%d<first=%d, ErrSnapOutOfDate", i, first)
 		return raft.ErrSnapOutOfDate
 	}
@@ -291,6 +300,13 @@ func (w *DiskStorage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte
 	if err := w.meta.StoreSnapshot(&snap); err != nil {
 		return err
 	}
+	// The snapshot stands for the entries in the files deleted below, so it must be synced to disk
+	// before they are removed; otherwise a power loss can leave the old snapshot without its log.
+	if err := w.syncMeta(); err != nil {
+		w.pendingSnapSync = i
+		return errors.Wrapf(err, "while syncing snapshot")
+	}
+	w.pendingSnapSync = 0
 	// Now we delete all the files which are below the snapshot index.
 	w.wal.deleteBefore(snap.Metadata.Index)
 	return nil
